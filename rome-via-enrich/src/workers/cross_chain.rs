@@ -57,6 +57,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+use super::hercules_source::{
+    cap_plan_to_slots, cut_plan_to_held_slot, permanently_unavailable, stop_after_held_miss, HerculesBatch,
+    HerculesSource, MissedSig,
+};
+
 const COMPUTE_BUDGET: &str = "ComputeBudget111111111111111111111111111111";
 const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 /// Associated Token Account program. A top-level `create` / `createIdempotent`
@@ -94,10 +99,19 @@ const DEFAULT_INFRA: &[&str] = &[
 /// (`rome-via-api`'s `TX_SELECT` and the `cross_vm_seams` worker) read the table
 /// through `COALESCE(ccc.rome_tx_type, 'Rhea')` and
 /// `COALESCE(jsonb_array_length(ccc.solana_legs), 0)`, so for them an absent row
-/// and a default row are the same value.
+/// and a default row are the same value. (`cpi_detail_every_cpi` adds rows that are all defaults
+/// but for the detail; `GET /cross-chain` lists them and `typeCounts.rhea` counts them.)
 fn is_informative(rome_tx_type: &str, solana_legs_empty: bool, has_cpi_target: bool) -> bool {
     rome_tx_type != "Rhea" || !solana_legs_empty || has_cpi_target
 }
+
+const SOL_SIGS_PLAIN: &str = "SELECT sol_signature, instr_idx, FALSE FROM rome_via.evm_tx_sol_tx
+     WHERE chain_id = $1 AND evm_tx_hash = $2";
+const SOL_SIGS_SCOPED: &str = "SELECT ets.sol_signature, ets.instr_idx, EXISTS (
+         SELECT 1 FROM rome_via.evm_tx_sol_tx o
+         WHERE o.chain_id = ets.chain_id AND o.slot_number = ets.slot_number
+           AND o.sol_signature = ets.sol_signature AND o.evm_tx_hash <> ets.evm_tx_hash)
+     FROM rome_via.evm_tx_sol_tx ets WHERE ets.chain_id = $1 AND ets.evm_tx_hash = $2";
 
 pub async fn run(
     pool: PgPool,
@@ -109,6 +123,11 @@ pub async fn run(
     extra_infra_programs: Vec<String>,
     program_labels: Vec<(String, String)>,
     cpi_plumbing_programs: Vec<String>,
+    cpi_detail_enabled: bool,
+    cpi_detail_every_cpi: bool,
+    hercules: Option<HerculesSource>,
+    skip_legless: bool,
+    scope_shared_sol_tx: bool,
     poll_interval: Duration,
     batch_size: i64,
 ) -> anyhow::Result<()> {
@@ -206,18 +225,75 @@ pub async fn run(
         // skips a boundary slot's tail. Fetch query unchanged; only what we
         // process + persist changes.
         let slots: Vec<i64> = rows.iter().map(|r| r.1).collect();
-        let plan = super::batch_cursor::plan_batch(&slots, batch_size as usize);
+        let mut plan = super::batch_cursor::plan_batch(&slots, batch_size as usize);
         if plan.giant_slot {
             warn!(worker = "cross_chain", slot = slots[0],
                   "single slot fills an entire batch; tail beyond batch_size cannot be deferred (unexpected on one-block-per-slot chains)");
         }
 
+        // `[features] cross_chain_tx_from_hercules`: read this batch's Solana txs from
+        // the stored blocks in the Hercules database. One Via query gives the Solana
+        // slot of every signature, the batch is cut so it needs at most
+        // `max_slots` distinct slots, and ONE Hercules query reads them. Off: this
+        // block does nothing and every tx comes from the RPC.
+        let mut herc: Option<HerculesBatch> = None;
+        let mut sig_slots: HashMap<String, i64> = HashMap::new();
+        if let Some(source) = &hercules {
+            // A poll restarting at a held cursor reads only the held slot's blocks.
+            plan = cut_plan_to_held_slot(plan, &slots, hold.streak > 0 && cursor == hold.cursor);
+            let tx_hashes: Vec<String> = rows[..plan.process_count].iter().map(|r| r.0.clone()).collect();
+            match load_sig_slots(&pool, chain_id, tx_hashes).await {
+                Ok(by_tx) => {
+                    let needs: Vec<Vec<i64>> = rows[..plan.process_count]
+                        .iter()
+                        .map(|r| by_tx.get(&r.0).map(|v| v.iter().map(|(_, s)| *s).collect()).unwrap_or_default())
+                        .collect();
+                    plan = cap_plan_to_slots(plan, &slots, &needs, source.max_slots());
+                    for row in &rows[..plan.process_count] {
+                        for (sig, slot) in by_tx.get(&row.0).into_iter().flatten() {
+                            sig_slots.insert(sig.clone(), *slot);
+                        }
+                    }
+                    herc = source.read_batch(&sig_slots).await;
+                }
+                Err(e) => warn!(worker = "cross_chain", error = %e,
+                                "signature slot lookup failed — reading this batch from the RPC"),
+            }
+        }
+        // `[features] cross_chain_skip_legless`: how far via-sync has copied
+        // `evm_tx_sol_tx`, read once per poll. Off: never read, no query is added.
+        // A failed read is "unknown", which defers like today.
+        let legs_synced_to: Option<i64> = if skip_legless {
+            load_legs_synced_to(&pool, chain_id)
+                .await
+                .map_err(|e| warn!(worker = "cross_chain", error = %e,
+                                   "evm_tx_sol_tx sync cursor read failed — deferring leg-less txs"))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let mut skipped_legless = 0u32;
+        let mut every_cpi_rows = 0u32;
+        let mut every_cpi_bytes = 0usize;
+        // Lazily read once per poll, only for a row whose misses might be permanent.
+        let mut first_available: Option<i64> = None;
+        let mut first_available_read = false;
+        let mut skipped_unavailable = 0u32;
+
         let mut earliest_miss: Option<(i64, super::rpc_verdict::MissKind)> = None;
 
         for (tx_hash, slot_number, block_number, ts_epoch, origination) in &rows[..plan.process_count] {
-            let sol_sigs: Vec<(String,)> = match sqlx::query_as(
-                "SELECT sol_signature FROM rome_via.evm_tx_sol_tx
-                 WHERE chain_id = $1 AND evm_tx_hash = $2",
+            // Hercules on: a miss is held, so later slots come back next poll anyway.
+            // Stop at the first held miss instead of reading the rest of the batch
+            // again. Rows of the miss's own slot are still processed.
+            if stop_after_held_miss(hercules.is_some(), earliest_miss.map(|(slot, _)| slot), *slot_number) {
+                break;
+            }
+            // `[features] scope_shared_sol_tx`: also the row's `instr_idx` and whether
+            // another EVM tx has a row for the same Solana tx. Off: no extra column work.
+            let sol_sigs: Vec<(String, i32, bool)> = match sqlx::query_as(
+                if scope_shared_sol_tx { SOL_SIGS_SCOPED } else { SOL_SIGS_PLAIN },
             )
             .bind(chain_id)
             .bind(tx_hash)
@@ -238,7 +314,19 @@ pub async fn run(
             // Solana legs exist" — grounding confirmed 0 permanent zero-leg
             // txs. Defer as transient rather than classifying (and persisting)
             // from data known to be incomplete.
+            //
+            // `cross_chain_skip_legless`: since Hercules keeps ONE leg per Solana tx
+            // (UNIQUE(slot_number, sol_signature)), a second EVM tx of the same
+            // Solana tx has none, ever. Once via-sync has copied this tx's slot the
+            // lag explanation no longer holds, so the tx is skipped with no verdict
+            // and the cursor moves on. Above the sync cursor, or switch off: defer.
             if sol_sigs.is_empty() {
+                if legless_is_permanent(skip_legless, legs_synced_to, *slot_number) {
+                    skipped_legless += 1;
+                    debug!(tx_hash, slot = *slot_number, legs_synced_to = ?legs_synced_to,
+                           "no Solana leg and its slot is synced — skipped, cursor not held");
+                    continue;
+                }
                 if earliest_miss.is_none() {
                     earliest_miss = Some((*slot_number, super::rpc_verdict::MissKind::Transient));
                 }
@@ -252,16 +340,51 @@ pub async fn run(
             // under rome-evm) are excluded by `fetch_tx_programs`.
             let mut top_level: HashSet<String> = HashSet::new();
             let mut cpi_target: Option<CpiTarget> = None;
+            // `[features] cpi_detail_enabled`: the call tree + token movements of the
+            // same sol_sig the CPI target came from. Always None when the switch is off.
+            let mut cpi_detail: Option<serde_json::Value> = None;
             let mut row_missed = false;
             let mut row_transient = false;
-            for (sig,) in &sol_sigs {
-                match fetch_tx_programs(&http, &solana_rpc_url, &program_labels, &cpi_plumbing, sig).await {
-                    Ok(Some((progs, target))) => {
+            let mut terminal_misses: Vec<MissedSig> = Vec::new();
+            for (sig, instr_idx, shared) in &sol_sigs {
+                // A shared Solana tx is read through this row's own instruction only.
+                let scope = super::cpi_detail::row_scope(scope_shared_sol_tx, *shared, *instr_idx);
+                // The stored Hercules block first (switch on); the RPC for whatever it
+                // did not give. With the switch off `herc` is None: the RPC only.
+                let from_hercules = analyze_from_hercules_with(
+                    herc.as_ref(),
+                    sig,
+                    &program_labels,
+                    &cpi_plumbing,
+                    cpi_detail_enabled,
+                    cpi_detail_every_cpi,
+                    scope,
+                );
+                let fetched = match from_hercules {
+                    Some(found) => Ok(Some(found)),
+                    None => {
+                        fetch_tx_programs(
+                            &http,
+                            &solana_rpc_url,
+                            &program_labels,
+                            &cpi_plumbing,
+                            cpi_detail_enabled,
+                            cpi_detail_every_cpi,
+                            scope,
+                            sig,
+                        )
+                        .await
+                    }
+                };
+                match fetched {
+                    Ok(Some((progs, target, detail))) => {
                         top_level.extend(progs);
                         // First CPI target across the tx's sol_sigs wins (a
                         // multi-sig iterative tx CPIs from one of its legs).
-                        if cpi_target.is_none() {
+                        // A target-less detail (`cpi_detail_every_cpi`) is kept until a leg has a target.
+                        if cpi_target.is_none() && (target.is_some() || cpi_detail.is_none()) {
                             cpi_target = target;
+                            cpi_detail = detail;
                         }
                     }
                     // E-N7/F4: Ok(None) = pruned / null / meta-absent / truncated =
@@ -269,6 +392,10 @@ pub async fn run(
                     Ok(None) => {
                         debug!(sig, "sol tx not retrievable/truncated — deferring tx");
                         row_missed = true;
+                        terminal_misses.push(MissedSig {
+                            slot: sig_slots.get(sig).copied(),
+                            absent_in_hercules: herc.as_ref().is_some_and(|h| h.absent.contains(sig)),
+                        });
                     }
                     // E-N7/F2: transport Err = TRANSIENT miss (recovers) — hold the
                     // row indefinitely; a recovered leg may reveal a native instr.
@@ -277,6 +404,25 @@ pub async fn run(
                         row_missed = true;
                         row_transient = true;
                     }
+                }
+            }
+            // Hercules on: a tx that no source can ever return (not in Hercules, below
+            // the RPC node's first available block) is skipped with no verdict, as the
+            // MAX_HOLD give-up does, instead of holding the cursor 30 polls for it. A
+            // transient error, an unreadable Hercules block, or a slot the RPC still
+            // has keeps today's hold.
+            if row_missed && !row_transient && hercules.is_some() {
+                if !first_available_read {
+                    first_available_read = true;
+                    first_available = super::rpc_verdict::fetch_first_available_block(&http, &solana_rpc_url)
+                        .await
+                        .map_err(|e| warn!(worker = "cross_chain", error = %e, "getFirstAvailableBlock failed — holding"))
+                        .ok();
+                }
+                if permanently_unavailable(&terminal_misses, first_available) {
+                    skipped_unavailable += 1;
+                    debug!(tx_hash, slot = *slot_number, "no source can return this tx — skipped, cursor not held");
+                    continue;
                 }
             }
             if row_missed {
@@ -315,7 +461,7 @@ pub async fn run(
             let solana_legs: Vec<serde_json::Value> = if rome_tx_type == "Romulus" {
                 sol_sigs
                     .iter()
-                    .map(|(sig,)| json!({ "solChain": solana_cluster, "solSignature": sig }))
+                    .map(|(sig, ..)| json!({ "solChain": solana_cluster, "solSignature": sig }))
                     .collect()
             } else {
                 Vec::new()
@@ -346,8 +492,17 @@ pub async fn run(
             // still UPSERTed, and the uninformative case runs as a bare UPDATE so
             // a reclassify pass can still downgrade a stale label — an UPDATE that
             // matches nothing is an index probe, not a write.
-            let informative =
-                is_informative(rome_tx_type, solana_legs_is_empty, cpi_target.is_some());
+            // A detail without a labelled target (`cpi_detail_every_cpi`) needs its row too.
+            let detail_only = cpi_detail_every_cpi && cpi_target.is_none() && cpi_detail.is_some();
+            if detail_only {
+                every_cpi_rows += 1;
+                every_cpi_bytes += cpi_detail.as_ref().map_or(0, |d| d.to_string().len());
+            }
+            let informative = is_informative(
+                rome_tx_type,
+                solana_legs_is_empty,
+                cpi_target.is_some() || detail_only,
+            );
 
             let result = if informative {
                 sqlx::query(
@@ -397,6 +552,22 @@ pub async fn run(
             .execute(&pool)
             .await;
 
+            // The detail goes in its own UPDATE after the row write so the existing
+            // statements stay as they are; it runs only with the switch on and a
+            // detail to store, and a failed write holds the cursor like any other.
+            let result = match (result, cpi_detail.as_ref()) {
+                (Ok(_), Some(detail)) if cpi_detail_enabled => sqlx::query(
+                    "UPDATE rome_via.cross_chain_correlations SET cpi_detail = $3
+                     WHERE chain_id = $1 AND tx_hash = $2",
+                )
+                .bind(chain_id)
+                .bind(tx_hash)
+                .bind(detail)
+                .execute(&pool)
+                .await,
+                (result, _) => result,
+            };
+
             match result {
                 Ok(_) => debug!(tx_hash, rome_tx_type, "classified tx"),
                 Err(e) => {
@@ -406,6 +577,19 @@ pub async fn run(
                     }
                 }
             }
+        }
+
+        if every_cpi_rows > 0 {
+            info!(worker = "cross_chain", every_cpi_rows, every_cpi_bytes,
+                  "cpi_detail_every_cpi: rows stored for txs with no labelled CPI target (rows, JSON bytes)");
+        }
+        if skipped_legless > 0 {
+            info!(worker = "cross_chain", skipped_legless, legs_synced_to = ?legs_synced_to,
+                  "skipped txs with no Solana leg in a slot via-sync has already copied; cursor not held");
+        }
+        if skipped_unavailable > 0 {
+            info!(worker = "cross_chain", skipped_unavailable, first_available = ?first_available,
+                  "skipped txs below the RPC history that Hercules does not hold; cursor not held");
         }
 
         // F6/E-N7: don't commit past an RPC miss OR a swallowed DB write. Hold
@@ -453,6 +637,78 @@ pub async fn run(
             tokio::time::sleep(poll_interval).await;
         }
     }
+}
+
+/// The stored-block half of reading one signature: the Hercules result for `sig`
+/// run through the same `analyze_response` as an RPC result. `None` when there is
+/// no Hercules batch (switch off, or the read failed), the signature was not
+/// found, or the stored copy is not usable (no logs, truncated logs); the caller
+/// then asks the RPC.
+#[cfg(test)]
+fn analyze_from_hercules(
+    herc: Option<&HerculesBatch>,
+    sig: &str,
+    program_labels: &HashMap<String, String>,
+    plumbing: &HashSet<String>,
+    cpi_detail_enabled: bool,
+    scope: Option<i32>,
+) -> Option<FetchedTx> {
+    analyze_from_hercules_with(herc, sig, program_labels, plumbing, cpi_detail_enabled, false, scope)
+}
+
+fn analyze_from_hercules_with(
+    herc: Option<&HerculesBatch>,
+    sig: &str,
+    program_labels: &HashMap<String, String>,
+    plumbing: &HashSet<String>,
+    cpi_detail_enabled: bool,
+    every_cpi: bool,
+    scope: Option<i32>,
+) -> Option<FetchedTx> {
+    let result = herc?.results.get(sig)?;
+    analyze_response_with(Some(result), sig, program_labels, plumbing, cpi_detail_enabled, every_cpi, scope)
+}
+
+/// The Solana slot of every signature of `tx_hashes`, grouped by EVM tx. One
+/// query for the whole batch (Via database only).
+async fn load_sig_slots(
+    pool: &PgPool,
+    chain_id: i64,
+    tx_hashes: Vec<String>,
+) -> Result<HashMap<String, Vec<(String, i64)>>, sqlx::Error> {
+    let found: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT evm_tx_hash, sol_signature, slot_number FROM rome_via.evm_tx_sol_tx
+         WHERE chain_id = $1 AND evm_tx_hash = ANY($2)",
+    )
+    .bind(chain_id)
+    .bind(tx_hashes)
+    .fetch_all(pool)
+    .await?;
+    let mut by_tx: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for (tx_hash, sig, slot) in found {
+        by_tx.entry(tx_hash).or_default().push((sig, slot));
+    }
+    Ok(by_tx)
+}
+
+/// The slot via-sync has copied `evm_tx_sol_tx` up to (`sync_cursors`), or `None`
+/// when it has recorded none. One cheap primary-key read.
+async fn load_legs_synced_to(pool: &PgPool, chain_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT last_synced_slot FROM rome_via.sync_cursors
+         WHERE chain_id = $1 AND table_name = 'evm_tx_sol_tx'",
+    )
+    .bind(chain_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `[features] cross_chain_skip_legless`: whether a tx with no `evm_tx_sol_tx`
+/// row will never get one. True only with the switch on, a known sync cursor,
+/// and the tx's slot at or below it (via-sync copies whole slots, so a leg that
+/// exists for that slot is already there). Everything else is sync lag: defer.
+fn legless_is_permanent(enabled: bool, legs_synced_to: Option<i64>, slot: i64) -> bool {
+    enabled && legs_synced_to.is_some_and(|synced| slot <= synced)
 }
 
 /// Parse a single Solana log line of the form `Program <ID> invoke [<N>]`,
@@ -557,6 +813,10 @@ fn extract_cpi_target(
     None
 }
 
+/// What `fetch_tx_programs` returns for one settling Solana tx: the depth-1
+/// program set, the CPI target, and (switch on) the stored CPI detail JSON.
+type FetchedTx = (HashSet<String>, Option<CpiTarget>, Option<serde_json::Value>);
+
 /// Fetch a Solana tx and return the set of **top-level (depth-1)** program IDs
 /// invoked by the tx's own instructions. Inner CPIs (depth ≥ 2 — e.g. a
 /// cached wrapper's SPL `transfer` under rome-evm) are intentionally excluded;
@@ -568,8 +828,11 @@ async fn fetch_tx_programs(
     rpc_url: &str,
     program_labels: &HashMap<String, String>,
     plumbing: &HashSet<String>,
+    cpi_detail_enabled: bool,
+    every_cpi: bool,
+    scope: Option<i32>,
     sig: &str,
-) -> anyhow::Result<Option<(HashSet<String>, Option<CpiTarget>)>> {
+) -> anyhow::Result<Option<FetchedTx>> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -587,11 +850,54 @@ async fn fetch_tx_programs(
         .error_for_status()?
         .json()
         .await?;
-    let Some(result) = resp.get("result") else {
-        return Ok(None);
-    };
+    Ok(analyze_response_with(
+        resp.get("result"),
+        sig,
+        program_labels,
+        plumbing,
+        cpi_detail_enabled,
+        every_cpi,
+        scope,
+    ))
+}
+
+/// Pure half of `fetch_tx_programs`: read one `getTransaction` `result` into the
+/// depth-1 program set, the CPI target and (switch on) the CPI detail. `None` =
+/// not reliably retrievable (null / meta-absent / truncated logs).
+///
+/// `scope` = `Some(instr_idx)` for a row of a Solana tx other EVM txs share
+/// (`[features] scope_shared_sol_tx`): the CPI target and detail come from that
+/// instruction's own lines only, with no token movements; the depth-1 program set stays
+/// the whole tx's. When the lines do not line up there is no target and no detail.
+#[cfg(test)]
+fn analyze_response(
+    result: Option<&serde_json::Value>,
+    sig: &str,
+    program_labels: &HashMap<String, String>,
+    plumbing: &HashSet<String>,
+    cpi_detail_enabled: bool,
+    scope: Option<i32>,
+) -> Option<FetchedTx> {
+    analyze_response_with(result, sig, program_labels, plumbing, cpi_detail_enabled, false, scope)
+}
+
+/// `analyze_response`, and with `every_cpi` (`[features] cpi_detail_every_cpi`) a detail for a tx
+/// that has no labelled CPI target but still calls another program: the tree is then rooted at
+/// the first depth >= 2 call of any program (plumbing included). With a target, or `every_cpi`
+/// off, the result is exactly `analyze_response`'s.
+#[allow(clippy::too_many_arguments)]
+fn analyze_response_with(
+    result: Option<&serde_json::Value>,
+    sig: &str,
+    program_labels: &HashMap<String, String>,
+    plumbing: &HashSet<String>,
+    cpi_detail_enabled: bool,
+    every_cpi: bool,
+    scope: Option<i32>,
+) -> Option<FetchedTx> {
+    let result = result?;
     if result.is_null() {
-        return Ok(None);
+        return None;
     }
     let empty = Vec::new();
     let logs = result
@@ -601,21 +907,39 @@ async fn fetch_tx_programs(
         .unwrap_or(&empty);
     let lines: Vec<&str> = logs.iter().filter_map(|e| e.as_str()).collect();
     // E-N7/F4: no log lines means `meta` was absent (meta:null) — we cannot
-    // classify. Treat as not-reliably-retrievable (Ok(None)) so the caller
+    // classify. Treat as not-reliably-retrievable (None) so the caller
     // defers, matching batch_trace's fetch and the E-N1 sentinel gate.
     if lines.is_empty() {
-        return Ok(None);
+        return None;
     }
     // E-N7: truncated logs are incomplete — a depth-1 native program could sit
-    // beyond the cut. Treat truncation as "not reliably retrievable" (Ok(None))
+    // beyond the cut. Treat truncation as "not reliably retrievable" (None)
     // so the caller defers the tx rather than misclassifying from partial logs.
     if lines.iter().any(|l| l.contains("Log truncated")) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some((
-        top_level_programs(&lines),
-        extract_cpi_target(&lines, program_labels, plumbing),
-    )))
+    let own = match scope {
+        None => None,
+        Some(instr_idx) => match super::cpi_detail::own_log_range(result, &lines, instr_idx) {
+            Some(range) => Some(range),
+            None => {
+                warn!(sig, instr_idx, "shared Solana tx: instruction log lines do not line up — no CPI target or detail");
+                return Some((top_level_programs(&lines), None, None));
+            }
+        },
+    };
+    let target = extract_cpi_target(own.as_ref().map_or(&lines[..], |r| &lines[r.clone()]), program_labels, plumbing);
+    // Built from the response already in hand: no extra RPC call.
+    let detail = if cpi_detail_enabled && target.is_some() {
+        super::cpi_detail::build_cpi_detail_in(sig, result, &lines, program_labels, plumbing, own)
+            .and_then(|d| serde_json::to_value(d).ok())
+    } else if cpi_detail_enabled && every_cpi {
+        super::cpi_detail::build_cpi_detail_in(sig, result, &lines, program_labels, &HashSet::new(), own)
+            .and_then(|d| serde_json::to_value(d).ok())
+    } else {
+        None
+    };
+    Some((top_level_programs(&lines), target, detail))
 }
 
 /// Classify a tx from its set of **top-level (depth-1)** invoked programs.
@@ -1041,6 +1365,100 @@ mod tests {
         );
     }
 
+    const KLEND: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+
+    // ── analyze_response(): the cpi_detail switch ────────────────────────────
+
+    fn kamino_fixture() -> (String, serde_json::Value) {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cpi_detail/kamino_deposit.json"
+        ))
+        .unwrap();
+        (v["signature"].as_str().unwrap().to_string(), v["response"]["result"].clone())
+    }
+
+    #[test]
+    fn switch_off_changes_nothing_and_stores_no_detail() {
+        let (sig, result) = kamino_fixture();
+        let pl = plumbing();
+        let labels = labels(&[(KLEND, "kaminoLend")]);
+        let off = analyze_response(Some(&result), &sig, &labels, &pl, false, None).expect("off");
+        let on = analyze_response(Some(&result), &sig, &labels, &pl, true, None).expect("on");
+        assert!(off.2.is_none());
+        // The program set and the CPI target are identical either way.
+        assert_eq!(off.0, on.0);
+        assert_eq!(off.1, on.1);
+        assert_eq!(off.1.as_ref().unwrap().instruction.as_deref(), Some("DepositReserveLiquidity"));
+    }
+
+    #[test]
+    fn switch_on_stores_detail_only_with_a_cpi_target() {
+        let (sig, result) = kamino_fixture();
+        let on = analyze_response(Some(&result), &sig, &HashMap::new(), &plumbing(), true, None).unwrap();
+        let detail = on.2.expect("detail for a CPI tx");
+        assert_eq!(detail["solSignature"], sig);
+        assert_eq!(detail["version"], 1);
+        // A tx whose only depth >= 2 calls are plumbing has no target → no detail.
+        let plain = serde_json::json!({
+            "meta": {"logMessages": [
+                "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf invoke [1]",
+                "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb invoke [2]",
+                "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb success",
+                "Program RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf success"
+            ]}
+        });
+        let r = analyze_response(Some(&plain), "s", &HashMap::new(), &plumbing(), true, None).unwrap();
+        assert!(r.1.is_none() && r.2.is_none());
+    }
+
+    /// `cpi_detail_every_cpi`: a tx whose only calls are plumbing gets a detail, a tx with a
+    /// labelled target gets exactly today's, a tx with no CPI at all gets none, and off is today's.
+    #[test]
+    fn every_cpi_stores_a_detail_for_plumbing_only_txs_and_changes_nothing_else() {
+        let rome = "RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf";
+        let plain = serde_json::json!({"meta": {"logMessages": [
+            format!("Program {rome} invoke [1]"),
+            format!("Program {SPL_TOKEN} invoke [2]"),
+            "Program log: Instruction: TransferChecked",
+            format!("Program {SPL_TOKEN} success"),
+            format!("Program {SPL_TOKEN} invoke [2]"),
+            format!("Program {SPL_TOKEN} success"),
+            format!("Program {rome} success"),
+        ]}});
+        let pl = plumbing();
+        let none = HashMap::new();
+        let off = analyze_response_with(Some(&plain), "s", &none, &pl, true, false, None).unwrap();
+        assert!(off.1.is_none() && off.2.is_none(), "off: as today");
+        assert_eq!(off, analyze_response(Some(&plain), "s", &none, &pl, true, None).unwrap());
+        let on = analyze_response_with(Some(&plain), "s", &none, &pl, true, true, None).unwrap();
+        assert!(on.1.is_none(), "still no labelled target");
+        let detail = on.2.expect("a detail for a plumbing-only CPI tx");
+        assert_eq!(detail["calls"].as_array().unwrap().len(), 3, "the Rome call and its two SPL calls");
+        assert_eq!(detail["calls"][1]["label"], "Token-2022");
+        assert_eq!(detail["calls"][1]["instruction"], "TransferChecked");
+        // The switch needs cpi_detail_enabled.
+        let gated = analyze_response_with(Some(&plain), "s", &none, &pl, false, true, None).unwrap();
+        assert!(gated.2.is_none());
+        // No CPI at all: nothing to show.
+        let flat = serde_json::json!({"meta": {"logMessages": [format!("Program {rome} invoke [1]"), format!("Program {rome} success")]}});
+        assert!(analyze_response_with(Some(&flat), "s", &none, &pl, true, true, None).unwrap().2.is_none());
+        // A tx with a labelled target: the same result with the switch on or off.
+        let (sig, result) = kamino_fixture();
+        let a = analyze_response_with(Some(&result), &sig, &none, &pl, true, false, None).unwrap();
+        let b = analyze_response_with(Some(&result), &sig, &none, &pl, true, true, None).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn unretrievable_responses_still_defer() {
+        let pl = plumbing();
+        let none = HashMap::new();
+        assert!(analyze_response(None, "s", &none, &pl, true, None).is_none());
+        assert!(analyze_response(Some(&serde_json::Value::Null), "s", &none, &pl, true, None).is_none());
+        let truncated = serde_json::json!({"meta": {"logMessages": ["Log truncated"]}});
+        assert!(analyze_response(Some(&truncated), "s", &none, &pl, true, None).is_none());
+    }
+
     #[test]
     fn ordinary_evm_tx_is_not_worth_a_row() {
         // The 99% case: default type, no legs, no CPI target. Every field would
@@ -1058,5 +1476,262 @@ mod tests {
             is_informative("Romulus", false, true),
             "all three signals at once"
         );
+    }
+
+    // ── Hercules stored blocks (`cross_chain_tx_from_hercules`) ──────────────
+    //
+    // A real Hadrian block (slot 521562437) as stored by Hercules, and the
+    // `getTransaction` result the RPC gave for each of its 14 signatures.
+
+    const STORED_BLOCK: &str = include_str!("../../tests/fixtures/hercules/block_521562437.json");
+    const RPC_RESULTS: &str = include_str!("../../tests/fixtures/hercules/rpc_results_521562437.json");
+    const CPI_SIG: &str =
+        "4wnjqPnji4gwqgQKMGedCKJsh5ZPfYMuQh7C2eFgJx3Ndeymv6WrD5uL3FsQBXmazwVS7fio4wW1HX6nGdAzHJo5";
+    const STORED_SLOT: i64 = 521562437;
+
+    fn rpc_results() -> HashMap<String, serde_json::Value> {
+        serde_json::from_str(RPC_RESULTS).unwrap()
+    }
+
+    /// What `read_batch` builds from the row Hercules returns for the block.
+    fn hercules_batch() -> HerculesBatch {
+        let wanted: HashMap<String, i64> = rpc_results().keys().map(|s| (s.clone(), STORED_SLOT)).collect();
+        super::super::hercules_source::classify_rows(
+            &wanted,
+            &[STORED_SLOT],
+            vec![(STORED_SLOT, Some(STORED_BLOCK.as_bytes().to_vec()))],
+        )
+    }
+
+    /// THE equality: for every signature of the block, the verdict inputs the
+    /// worker derives from the stored block (depth-1 programs, CPI target, CPI
+    /// detail) equal what it derives from the RPC result of the same signature,
+    /// with the CPI-detail switch off and on.
+    #[test]
+    fn a_stored_block_gives_the_same_result_as_the_rpc() {
+        let pl = plumbing();
+        let labels: HashMap<String, String> = HashMap::new();
+        let batch = hercules_batch();
+        assert_eq!(batch.results.len(), 14);
+        let mut with_logs = 0;
+        let mut with_target = 0;
+        for cpi_detail in [false, true] {
+            for (sig, rpc) in rpc_results() {
+                let from_rpc = analyze_response(Some(&rpc), &sig, &labels, &pl, cpi_detail, None);
+                let from_stored = analyze_from_hercules(Some(&batch), &sig, &labels, &pl, cpi_detail, None);
+                assert_eq!(from_stored, from_rpc, "{sig} (cpi_detail={cpi_detail})");
+                if cpi_detail {
+                    with_logs += from_rpc.is_some() as u32;
+                    with_target += from_rpc.as_ref().is_some_and(|f| f.1.is_some()) as u32;
+                }
+            }
+        }
+        assert!(with_logs >= 10, "the fixture must exercise real logs, got {with_logs}");
+        assert!(with_target >= 1, "the fixture must include a CPI target");
+    }
+
+    /// The CPI-detail transaction of that block: the call tree and the token
+    /// movements come out of the stored block exactly as from the RPC.
+    #[test]
+    fn the_cpi_detail_tx_matches_in_full() {
+        let pl = plumbing();
+        let labels: HashMap<String, String> = HashMap::new();
+        let batch = hercules_batch();
+        let rpc = rpc_results();
+        let want = analyze_response(Some(&rpc[CPI_SIG]), CPI_SIG, &labels, &pl, true, None).expect("rpc result");
+        let got = analyze_from_hercules(Some(&batch), CPI_SIG, &labels, &pl, true, None).expect("stored result");
+        assert!(want.1.is_some(), "the tx carries a CPI target");
+        let detail = want.2.clone().expect("the tx carries CPI detail");
+        assert!(!detail["calls"].as_array().unwrap().is_empty());
+        assert!(!detail["tokenMovements"].as_array().unwrap().is_empty());
+        assert_eq!(got, want);
+    }
+
+    /// Hercules off, read failed, signature not found or stored copy unusable:
+    /// nothing comes from Hercules and the caller asks the RPC.
+    #[test]
+    fn without_a_usable_stored_copy_the_rpc_is_asked() {
+        let pl = plumbing();
+        let labels: HashMap<String, String> = HashMap::new();
+        // Switch off / read failed: no batch at all.
+        assert!(analyze_from_hercules(None, CPI_SIG, &labels, &pl, true, None).is_none());
+        // Read ok, signature absent or never judged.
+        let mut batch = hercules_batch();
+        batch.results.remove(CPI_SIG);
+        batch.absent.insert(CPI_SIG.to_string());
+        assert!(analyze_from_hercules(Some(&batch), CPI_SIG, &labels, &pl, true, None).is_none());
+        assert!(analyze_from_hercules(Some(&HerculesBatch::default()), CPI_SIG, &labels, &pl, true, None).is_none());
+        // A stored copy with truncated logs is not trusted: ask the RPC, as today.
+        let mut batch = hercules_batch();
+        let stored = batch.results.get_mut(CPI_SIG).unwrap();
+        stored["meta"]["logMessages"] = serde_json::json!(["Program x invoke [1]", "Log truncated"]);
+        assert!(analyze_from_hercules(Some(&batch), CPI_SIG, &labels, &pl, true, None).is_none());
+        // A stored copy with no meta is not trusted either.
+        let mut batch = hercules_batch();
+        batch.results.get_mut(CPI_SIG).unwrap()["meta"] = serde_json::Value::Null;
+        assert!(analyze_from_hercules(Some(&batch), CPI_SIG, &labels, &pl, true, None).is_none());
+    }
+
+    // ── cross_chain_skip_legless ─────────────────────────────────────────────
+
+    /// The cursor `run` persists for one leg-less tx at `slot` in a batch whose
+    /// plan cursor is `plan_cursor`, mirroring the loop: a permanent leg-less tx
+    /// sets no miss, any other zero-leg tx sets a Transient miss at its slot.
+    fn persisted_cursor_for_legless_tx(
+        enabled: bool,
+        legs_synced_to: Option<i64>,
+        slot: i64,
+        plan_cursor: i64,
+    ) -> i64 {
+        let miss = (!legless_is_permanent(enabled, legs_synced_to, slot))
+            .then_some((slot, super::super::rpc_verdict::MissKind::Transient));
+        super::super::rpc_verdict::valve_persist_cursor(
+            plan_cursor,
+            miss,
+            super::super::rpc_verdict::HoldState::clear(),
+            30,
+        )
+        .persist
+    }
+
+    /// Switch on, tx's slot at or below the sync cursor: permanent, the cursor
+    /// advances to the plan cursor (it must not be held forever).
+    #[test]
+    fn legless_tx_below_the_sync_cursor_advances_the_cursor_with_the_switch_on() {
+        assert!(legless_is_permanent(true, Some(521_575_700), 521_575_579));
+        assert!(legless_is_permanent(true, Some(521_575_579), 521_575_579), "at the cursor counts");
+        assert_eq!(
+            persisted_cursor_for_legless_tx(true, Some(521_575_700), 521_575_579, 521_575_600),
+            521_575_600
+        );
+    }
+
+    /// Switch off: today's behaviour exactly, whatever the sync cursor says.
+    #[test]
+    fn legless_tx_is_deferred_with_the_switch_off() {
+        assert!(!legless_is_permanent(false, Some(521_575_700), 521_575_579));
+        assert!(!legless_is_permanent(false, None, 521_575_579));
+        assert_eq!(
+            persisted_cursor_for_legless_tx(false, Some(521_575_700), 521_575_579, 521_575_600),
+            521_575_578,
+            "cursor held just below the leg-less tx's slot"
+        );
+    }
+
+    /// Switch on, but the tx's slot is above the sync cursor (real sync lag), or
+    /// the cursor is unknown: still deferred.
+    #[test]
+    fn legless_tx_above_the_sync_cursor_or_with_no_cursor_is_deferred_with_the_switch_on() {
+        assert!(!legless_is_permanent(true, Some(521_575_578), 521_575_579));
+        assert!(!legless_is_permanent(true, None, 521_575_579));
+        assert_eq!(
+            persisted_cursor_for_legless_tx(true, Some(521_575_578), 521_575_579, 521_575_600),
+            521_575_578
+        );
+        assert_eq!(persisted_cursor_for_legless_tx(true, None, 521_575_579, 521_575_600), 521_575_578);
+    }
+
+    // ── scope_shared_sol_tx ──────────────────────────────────────────────────
+
+    /// Solana tx S: EVM tx A (top-level instruction 0) CPIs to X, EVM tx B (instruction 1) to Y.
+    const SHARED_LOGS: [&str; 10] = [
+        "Program Rome1 invoke [1]",
+        "Program X1 invoke [2]",
+        "Program log: Instruction: SwapA",
+        "Program X1 success",
+        "Program Rome1 success",
+        "Program Rome1 invoke [1]",
+        "Program Y1 invoke [2]",
+        "Program log: Instruction: SwapB",
+        "Program Y1 success",
+        "Program Rome1 success",
+    ];
+
+    fn scope_plumbing() -> HashSet<String> {
+        ["Rome1".to_string()].into()
+    }
+
+    fn shared_tx(logs: &[&str]) -> serde_json::Value {
+        let mut tx = super::super::cpi_detail::test_tx(
+            &["Rome1", "X1", "Y1"],
+            &[0, 0],
+            &[(0, &[(1, 2)]), (1, &[(2, 2)])],
+            logs,
+        );
+        let bal = |amount: &str| json!([{"accountIndex": 1, "mint": "M", "owner": "o", "uiTokenAmount": {"amount": amount, "decimals": 6}}]);
+        tx["meta"]["preTokenBalances"] = bal("5");
+        tx["meta"]["postTokenBalances"] = bal("9");
+        tx
+    }
+
+    fn analyzed(tx: &serde_json::Value, scope: Option<i32>) -> Option<FetchedTx> {
+        analyze_response(Some(tx), "S", &HashMap::new(), &scope_plumbing(), true, scope)
+    }
+
+    fn target_of(r: &FetchedTx) -> Option<(&str, Option<&str>)> {
+        r.1.as_ref().map(|t| (t.program.as_str(), t.instruction.as_deref()))
+    }
+
+    #[test]
+    fn shared_rows_get_their_own_target_and_detail() {
+        let tx = shared_tx(&SHARED_LOGS);
+        let a = analyzed(&tx, Some(0)).unwrap();
+        let b = analyzed(&tx, Some(1)).unwrap();
+        assert_eq!(target_of(&a), Some(("X1", Some("SwapA"))));
+        assert_eq!(target_of(&b), Some(("Y1", Some("SwapB"))));
+        for (r, program) in [(&a, "X1"), (&b, "Y1")] {
+            let detail = r.2.as_ref().expect("detail");
+            let calls: Vec<&str> = detail["calls"].as_array().unwrap().iter().map(|c| c["program"].as_str().unwrap()).collect();
+            assert_eq!(calls, vec!["Rome1", program]);
+            assert_eq!(detail["tokenMovements"], json!([]), "balances cover the whole tx");
+            // The Rhea/Romulus input stays the whole tx's.
+            assert_eq!(r.0, set(&["Rome1"]));
+        }
+    }
+
+    #[test]
+    fn unscoped_is_todays_output() {
+        // Switch off, or a Solana tx nobody shares: no scope, the whole tx for every row.
+        let tx = shared_tx(&SHARED_LOGS);
+        let whole = analyzed(&tx, None).unwrap();
+        assert_eq!(target_of(&whole), Some(("X1", Some("SwapA"))));
+        assert_eq!(whole.2.as_ref().unwrap()["tokenMovements"].as_array().unwrap().len(), 1);
+        assert_eq!(whole.2.as_ref().unwrap()["calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn misaligned_log_gives_no_target_and_no_detail() {
+        // The log's first top-level invoke names another program than instruction 0.
+        let mut logs = SHARED_LOGS.to_vec();
+        logs[0] = "Program Z9 invoke [1]";
+        let tx = shared_tx(&logs);
+        let r = analyzed(&tx, Some(0)).unwrap();
+        assert!(r.1.is_none() && r.2.is_none());
+        assert!(r.0.contains("Rome1"), "the whole-tx program set is unchanged");
+    }
+
+    #[test]
+    fn a_cpid_call_is_scoped_by_its_inner_position() {
+        let logs = [
+            "Program R invoke [1]",
+            "Program Rome1 invoke [2]",
+            "Program X1 invoke [3]",
+            "Program X1 success",
+            "Program Rome1 success",
+            "Program Rome1 invoke [2]",
+            "Program Y1 invoke [3]",
+            "Program Y1 success",
+            "Program Rome1 success",
+            "Program R success",
+        ];
+        let inner: &[(usize, u32)] = &[(1, 2), (2, 3), (1, 2), (3, 3)];
+        let tx = super::super::cpi_detail::test_tx(&["R", "Rome1", "X1", "Y1"], &[0], &[(0, inner)], &logs);
+        let base = 1 << 20;
+        let b = analyzed(&tx, Some(base + 2)).unwrap();
+        assert_eq!(target_of(&b), Some(("Y1", None)));
+        assert_eq!(target_of(&analyzed(&tx, Some(base)).unwrap()), Some(("X1", None)));
+        assert_eq!(target_of(&analyzed(&tx, None).unwrap()), Some(("X1", None)));
+        let calls = b.2.unwrap()["calls"].as_array().unwrap().len();
+        assert_eq!(calls, 2);
     }
 }

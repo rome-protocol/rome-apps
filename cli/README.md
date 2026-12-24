@@ -86,11 +86,15 @@ cli -p $PROGRAM_ID -c 1001 -u $RPC deallocate-resources ./cfg/proxy-config.yml
 
 ## Docker
 
-The `romeprotocol/rome-apps` image includes the CLI at `/opt/cli`.
+The `ghcr.io/rome-protocol/rome-apps` image includes the CLI at `/opt/cli`. Its tags are
+`<version>-testnet` and `<version>-mainnet` (for example `v0.9.0-testnet`), one for each
+network build of the on-chain program.
 [`docker-compose.yml`](docker-compose.yml) contains ready-made services for the read-only
-and resource commands. Set `PROGRAM_ID`, `CHAIN_ID` and `SOLANA_RPC` before running them:
+and resource commands. Set `ROME_APPS_IMAGE`, `PROGRAM_ID`, `CHAIN_ID` and `SOLANA_RPC` before
+running them:
 
 ```sh
+ROME_APPS_IMAGE=ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet \
 PROGRAM_ID=<ROME_EVM_PROGRAM_ID> CHAIN_ID=1001 SOLANA_RPC=http://localhost:8899 \
   docker compose -f cli/docker-compose.yml run --rm get_rollups
 ```

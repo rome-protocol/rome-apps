@@ -10,10 +10,10 @@ pub struct SyncConfig {
     pub chain_id: u64,
 
     /// Connection URL for the source Hercules Postgres database (read-only).
-    pub source_db_url: String,
+    pub source_db_url: rome_via_classify::redact::SecretUrl,
 
     /// Connection URL for the target rome_via_db Postgres database (read-write).
-    pub target_db_url: String,
+    pub target_db_url: rome_via_classify::redact::SecretUrl,
 
     /// How often to poll Hercules for new rows, in MILLISECONDS.
     ///
@@ -50,6 +50,23 @@ pub struct SyncConfig {
     /// Address for the HTTP health server.
     #[serde(default = "default_health_addr")]
     pub health_addr: SocketAddr,
+
+    /// Feature switches. Every switch defaults to off; an absent `[features]` table is all off.
+    #[serde(default)]
+    pub features: Features,
+}
+
+/// The `[features]` table of the rome-via-sync TOML config.
+///
+/// The same table is rendered into every rome-via service, so each reads only its own keys
+/// and ignores the rest (no `deny_unknown_fields`). Off is exactly the behaviour before the switch.
+#[derive(serde::Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Features {
+    /// When true, the "N new transactions" badge (SSE `rome_via_new_tx`: `txCount` and the
+    /// announced hash) leaves out every oracle selector (`is_oracle_method_with(.., true)`: legacy
+    /// `refresh()`, PriceBook `refreshAll`, Atlas `update`). Off: only `0xf8ac93e8` is left out.
+    #[serde(default)]
+    pub badge_oracle_set: bool,
 }
 
 
@@ -99,8 +116,21 @@ impl SyncConfig {
             .map_err(|e| anyhow::anyhow!("Failed to read config file {:?}: {e}", path))?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| anyhow::anyhow!("Config file is not valid UTF-8: {e}"))?;
-        toml::from_str(text)
-            .map_err(|e| anyhow::anyhow!("Failed to parse TOML config: {e}"))
+        Self::parse_toml(text)
+    }
+
+    /// Parse TOML text. A parse error never echoes the source excerpt (it may hold a credentialed URL).
+    pub fn parse_toml(text: &str) -> anyhow::Result<Self> {
+        toml::from_str(text).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to parse TOML config: {}",
+                rome_via_classify::redact::describe_parse_error(
+                    e.message(),
+                    text,
+                    e.span().map(|s| s.start)
+                )
+            )
+        })
     }
 }
 
@@ -130,5 +160,77 @@ mod poll_interval_tests {
     fn idle_ceiling_converts_to_millis() {
         let c = cfg(Some(400), 2);
         assert_eq!(c.max_idle_poll_interval_ms(), c.max_idle_poll_interval_seconds * 1_000);
+    }
+}
+
+#[cfg(test)]
+mod features_tests {
+    use super::*;
+
+    const BASE: &str = "source_db_url = \"postgres://s\"\ntarget_db_url = \"postgres://t\"\n";
+
+    #[test]
+    fn features_default_to_off_when_the_table_is_absent() {
+        let cfg = SyncConfig::parse_toml(BASE).expect("parses");
+        assert!(!cfg.features.badge_oracle_set);
+        assert_eq!(cfg.features, Features::default());
+    }
+
+    #[test]
+    fn features_default_to_off_when_the_table_is_empty() {
+        let cfg = SyncConfig::parse_toml(&format!("{BASE}[features]\n")).expect("parses");
+        assert!(!cfg.features.badge_oracle_set);
+    }
+
+    #[test]
+    fn badge_oracle_set_can_be_turned_on() {
+        let cfg = SyncConfig::parse_toml(&format!("{BASE}[features]\nbadge_oracle_set = true\n"))
+            .expect("parses");
+        assert!(cfg.features.badge_oracle_set);
+    }
+
+    #[test]
+    fn unknown_features_keys_are_ignored() {
+        let cfg = SyncConfig::parse_toml(&format!(
+            "{BASE}[features]\natlas_book_oracle = true\nsolgate_stats = false\nbadge_oracle_set = true\n"
+        ))
+        .expect("parses");
+        assert!(cfg.features.badge_oracle_set);
+        let cfg = SyncConfig::parse_toml(&format!("{BASE}[features]\natlas_book_oracle = true\n"))
+            .expect("parses");
+        assert!(!cfg.features.badge_oracle_set);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    // Credential-shaped values are built at run time, never written as one literal.
+    fn secret_url() -> (String, String) {
+        let pass = ["pw", "-", "zq81"].concat();
+        (["postgres://", "svc_user", ":", &pass, "@", "db.example:5432/rome_via"].concat(), pass)
+    }
+
+    #[test]
+    fn debug_of_the_config_hides_url_credentials() {
+        let (url, pass) = secret_url();
+        let cfg = SyncConfig::parse_toml(&format!("source_db_url = \"{url}\"\ntarget_db_url = \"{url}\"\n"))
+            .expect("parses");
+        let dump = format!("{cfg:?}");
+        assert!(!dump.contains(&pass) && !dump.contains("svc_user"), "{dump}");
+        assert!(dump.contains("db.example:5432/rome_via"), "{dump}");
+        assert_eq!(&*cfg.source_db_url, url.as_str());
+    }
+
+    #[test]
+    fn a_parse_error_never_echoes_the_credentialed_url() {
+        let (url, pass) = secret_url();
+        let err = SyncConfig::parse_toml(&format!(
+            "chain_id = \"{url}\"\nsource_db_url = \"{url}\"\ntarget_db_url = \"{url}\"\n"
+        ))
+        .expect_err("wrong type");
+        let msg = format!("{err:#}");
+        assert!(!msg.contains(&pass) && !msg.contains("svc_user"), "{msg}");
     }
 }

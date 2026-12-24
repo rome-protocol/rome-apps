@@ -8,7 +8,6 @@ use crate::{
     state::AppState,
     throughput_calc::{peak_tps, BlockPoint},
 };
-use rome_via_classify::ORACLE_SELECTORS;
 
 const MIN_ELAPSED_SECONDS: i64 = 1;
 
@@ -46,19 +45,25 @@ pub async fn current_tps(State(state): State<AppState>, Query(q): Query<CurrentT
     let window = q.window_seconds.unwrap_or(3600).clamp(1, 86400);
     let chain_id = state.chain_id;
     let db = state.db.clone();
+    let oracle = state.features.oracle_selectors();
     // Home-page TPS tile: same windowed JOIN+COUNT as stats/overview. Memoize
     // briefly so refreshes + SSE polls don't re-run it against the DB every time.
     let body = crate::cache::cached_json(
         &state,
         &format!("rome_via:current_tps:{chain_id}:{window}"),
         5,
-        move || async move { current_tps_compute(&db, chain_id, window).await },
+        move || async move { current_tps_compute(&db, chain_id, window, oracle).await },
     )
     .await?;
     Ok(Json(body))
 }
 
-async fn current_tps_compute(db: &sqlx::PgPool, chain_id: i64, window: i64) -> Result<serde_json::Value, AppError> {
+async fn current_tps_compute(
+    db: &sqlx::PgPool,
+    chain_id: i64,
+    window: i64,
+    oracle_selectors: &[&str],
+) -> Result<serde_json::Value, AppError> {
     let row = sqlx::query(
         r#"
         SELECT
@@ -72,7 +77,7 @@ async fn current_tps_compute(db: &sqlx::PgPool, chain_id: i64, window: i64) -> R
           AND eb.params_block_timestamp > (EXTRACT(EPOCH FROM NOW()) - $2)::NUMERIC
         "#,
     )
-    .bind(chain_id).bind(window).bind(ORACLE_SELECTORS)
+    .bind(chain_id).bind(window).bind(oracle_selectors)
     .fetch_one(db).await?;
 
     let total: i64 = row.try_get::<Option<i64>, _>("total_txs")?.unwrap_or(0);

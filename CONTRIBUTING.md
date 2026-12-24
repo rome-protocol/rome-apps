@@ -64,7 +64,8 @@ cargo clippy --workspace
 
 The Rust toolchain is pinned to **1.93.1** in `rust-toolchain.toml`. The Docker builder
 image (`rust:<version>-slim-trixie` in `docker/Dockerfile`) must use the same compiler
-version. **Bump both together**, never one without the other. The Docker build compiles
+version. **Bump both together**, never one without the other. The Dockerfile pins that base
+by digest, so its tag and its digest change together. The Docker build compiles
 with `RUSTFLAGS="-D warnings"`, so new warnings fail the image build.
 
 ### Design rules
@@ -135,8 +136,8 @@ Rules:
 | CLI commands | Manual verification (there are no automated CLI tests) |
 | `rome-sdk` APIs | `cargo build --workspace`: every service must compile |
 | Docker entrypoint or configuration | Any compose files or deployment templates that use the same image |
-| Solana base image tag | `romeprotocol/agave-validator` pin in `docker/Dockerfile` |
-| Rust toolchain version | `rust-toolchain.toml` **and** the Dockerfile `rust:<version>-slim-trixie` base |
+| Solana version the program is built with (`rome-evm` `Cargo.toml`, `[workspace.metadata.cli]`) | `SOLANA_VERSION` and `SOLANA_SHA256` in `docker/Dockerfile`: keep the image's Solana CLI at the same version |
+| Rust toolchain version | `rust-toolchain.toml` **and** the Dockerfile `rust:<version>-slim-trixie` base: change its tag **and** its `@sha256:` digest together |
 | rome-via-sync schema / migrations | rome-via-enrich (reads sync tables), rome-via-api (reads both), rome-audit (shares the migrations table) |
 | rome-via-enrich migrations | Next free number in the band; check the directory first |
 | rome-via-enrich workers | rome-via-api derived-data queries; supervised restart behavior on panic |

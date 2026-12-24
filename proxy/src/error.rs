@@ -17,6 +17,23 @@ pub const LOGS_LIMIT_EXCEEDED_CODE: i32 = -32005;
 /// String-matched here because the SDK surfaces it as `RomeEvmError::Custom`.
 const GET_LOGS_OVERFLOW_MARKER: &str = "returned more than";
 
+/// JSON-RPC "invalid params".
+const INVALID_PARAMS_CODE: i32 = -32602;
+
+/// `true` for the SDK's pre-instruction errors that the caller's own input
+/// causes (`opts.preInstructions`): a refused program or tag, a size
+/// bound, a missing program, a failed instruction, the CU bound, too many.
+/// The upstream read failures (`account read failed`, `account read returned the
+/// wrong number of accounts`) are not input errors and keep the generic mapping.
+fn is_pre_ix_input_error(msg: &str) -> bool {
+    if msg.starts_with("too many pre-instructions") {
+        return true;
+    }
+    msg.strip_prefix("pre-instruction ").is_some_and(|rest| {
+        !rest.contains("account read failed") && !rest.contains("account read returned")
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("Response failed: {0}")]
@@ -57,6 +74,9 @@ impl From<ApiError> for ErrorObjectOwned {
                 let data = revert_msg(err.to_string());
                 let hex = format!("0x{}", hex::encode(data));
                 ErrorObjectOwned::owned(3, err.to_string(), Some(hex))
+            }
+            ApiError::RomeEvmError(RomeEvmError::Custom(msg)) if is_pre_ix_input_error(&msg) => {
+                ErrorObjectOwned::owned(INVALID_PARAMS_CODE, msg, None::<String>)
             }
             ApiError::RomeEvmError(RomeEvmError::Custom(msg))
                 if msg.contains("get_logs") && msg.contains(GET_LOGS_OVERFLOW_MARKER) =>
@@ -108,6 +128,75 @@ mod tests {
     //! Infura/Alchemy/geth emit — it must NOT surface as a generic
     //! call-execution failure.
     use super::*;
+
+    /// Pre-instruction errors the caller's input causes are -32602; a revert
+    /// stays code 3; an upstream read failure keeps the generic code.
+    #[test]
+    fn pre_instruction_errors_map_to_invalid_params_and_revert_stays_code_3() {
+        for msg in [
+            "pre-instruction 1: program Foo is not allowed",
+            "pre-instruction 0: failed: Custom(1)",
+            "too many pre-instructions: 9, maximum is 8",
+            // the bounded-read and bound refusals of the SDK's profile-based limits
+            "pre-instruction 0: 17 accounts, maximum is 16",
+            "pre-instruction 2: 17 distinct data accounts, maximum is 16",
+            "pre-instruction 1: account X is longer than 16384 bytes, the maximum for one account",
+            "pre-instruction 3: account X would be 20000 bytes, maximum for one account is 16384",
+            "pre-instruction 0: pre-instructions use 1400001 CU, maximum is 1400000",
+            "pre-instruction accounts: the listed accounts hold 70000 bytes, maximum is 65536",
+            // the SDK's refusal texts that name the limit, its value and the setting
+            "pre-instruction 0: lists 65 accounts; a pre-instruction may list at most 16 \
+             (proxy setting pre_instruction_limits.max_accounts_per_instruction; the transaction's \
+             own accounts are not limited by this)",
+            "too many pre-instructions: the request has 9; a request may carry at most 8 \
+             (proxy setting pre_instruction_limits.max_instructions; ComputeBudget instructions count)",
+            "pre-instruction 0: lists 17 distinct data accounts across all pre-instructions; the \
+             request may list at most 16 (proxy setting pre_instruction_limits.max_distinct_accounts, \
+             or limits.max_distinct_accounts of the profile limited; the transaction's own accounts \
+             are not limited by this)",
+            "pre-instruction 0: carries 5000 data bytes; a pre-instruction may carry at most 4096 \
+             (a fixed proxy limit, not a setting)",
+            "pre-instruction 0: account X is longer than 16384 bytes; a listed account may hold at \
+             most 16384 bytes (proxy setting pre_instruction_limits.max_account_bytes)",
+            "pre-instruction 3: account X would be 20000 bytes after the instruction; one account \
+             may hold at most 16384 bytes (proxy setting pre_instruction_limits.max_account_bytes)",
+            "pre-instruction 1: pre-instructions use more than 1400000 CU; all pre-instructions \
+             together may use at most 1400000 CU (proxy setting pre_instruction_limits.max_cu)",
+            "pre-instruction accounts: the listed accounts hold 70000 bytes together; they may hold \
+             at most 65536 bytes (proxy setting pre_instruction_limits.max_total_bytes)",
+            "pre-instruction accounts: pre-instructions and the deposit need 1412000 CU; a \
+             transaction may use at most 1400000 (a fixed Solana limit, not a setting)",
+            "pre-instruction 0: added program X has more than 2097152 bytes of code; the code of an \
+             added program may be at most 2097152 bytes (a fixed proxy limit, not a setting)",
+        ] {
+            let obj: ErrorObjectOwned =
+                ApiError::RomeEvmError(RomeEvmError::Custom(msg.to_string())).into();
+            assert_eq!(obj.code(), INVALID_PARAMS_CODE, "{msg}");
+            assert!(obj.message().contains(msg));
+        }
+        let read: ErrorObjectOwned = ApiError::RomeEvmError(RomeEvmError::Custom(
+            "pre-instruction 0: account read failed: upstream".to_string(),
+        ))
+        .into();
+        assert_eq!(read.code(), CALL_EXECUTION_FAILED_CODE);
+        for upstream in [
+            "pre-instruction accounts: account read failed: upstream",
+            "pre-instruction accounts: account read returned the wrong number of accounts",
+        ] {
+            let obj: ErrorObjectOwned =
+                ApiError::RomeEvmError(RomeEvmError::Custom(upstream.to_string())).into();
+            assert_eq!(obj.code(), CALL_EXECUTION_FAILED_CODE, "{upstream}");
+        }
+        let other: ErrorObjectOwned =
+            ApiError::RomeEvmError(RomeEvmError::Custom("something else".to_string())).into();
+        assert_eq!(other.code(), CALL_EXECUTION_FAILED_CODE);
+        let revert: ErrorObjectOwned = ApiError::RomeEvmError(RomeEvmError::EmulationRevert(
+            "execution reverted".to_string(),
+            "0x08c379a0".to_string(),
+        ))
+        .into();
+        assert_eq!(revert.code(), 3);
+    }
 
     #[test]
     fn get_logs_overflow_maps_to_limit_exceeded_code() {

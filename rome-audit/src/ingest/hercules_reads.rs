@@ -387,8 +387,8 @@ pub async fn tx_receipt_info(
 
 /// Every historical `evm_log` at `address` matching `topic0`, shaped as the
 /// resolver's [`LogEntry`] — the DB-backed equivalent of the proxy's
-/// `eth_getLogs` over `[Earliest, Latest]`, which the production proxy caps
-/// at 12,000 blocks (`-32005 block range too wide`) so the resolver's
+/// `eth_getLogs` over `[Earliest, Latest]`, a range over the production
+/// proxy's block-range cap (`-32005 block range too wide`), so the resolver's
 /// first pass can never complete a real log walk through it. The proxy's
 /// `eth_getLogs` is itself backed by THIS `evm_log` table, so serving the
 /// resolver's log history straight from the indexed source is the same data

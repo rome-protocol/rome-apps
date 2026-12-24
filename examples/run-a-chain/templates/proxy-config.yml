@@ -1,0 +1,92 @@
+# Proxy configuration. Render with envsubst into config/proxy-config.yml (see README.md).
+# Each setting is explained in docs/run-a-chain/08-proxy.md. A key that is left out has its default.
+
+program_id: "${PROGRAM_ID}"
+chain_id: ${CHAIN_ID}
+proxy_host: "0.0.0.0:9090"
+metrics_host: "0.0.0.0:9091"            # /metrics and /healthz; do not publish
+
+solana:
+  rpc_url: "${SOLANA_RPC_URL}"
+  commitment: confirmed
+  single_account_reads_via_multiple: true   # a node error is not read as "account missing"
+  confirm:
+    mode: ws                              # poll | ws | hybrid
+    ws_url: "${SOLANA_WS_URL}"
+    poll_on_ws_drop: true                 # also poll while the WebSocket is down
+  failover:
+    enabled: true                         # stays off if the url equals rpc_url
+    urls:
+      - "${SOLANA_BACKUP_RPC_URL}"
+
+# One lane for each fee recipient of each payer. A lane carries one transaction at a time.
+payers:
+  - payer_keypair: "/keys/payer1.json"
+    fee_recipients: ["${FEE_RECIPIENT_1}"]
+  - payer_keypair: "/keys/payer2.json"
+    fee_recipients: ["${FEE_RECIPIENT_2}"]
+  - payer_keypair: "/keys/payer3.json"
+    fee_recipients: ["${FEE_RECIPIENT_3}"]
+  - payer_keypair: "/keys/payer4.json"
+    fee_recipients: ["${FEE_RECIPIENT_4}"]
+
+ethereum_storage:
+  type: pg_storage
+  pg_reads_off_workers: true              # database reads on the blocking pool
+  get_logs_index_bounds: true             # only with hercules parse_mode single_state_slot_aligned
+  get_logs_max_logs: 10000                # more matching logs in one query is an error
+  get_logs_max_response_bytes: 5000000
+  receipt_log_index_fix: true             # receipt logIndex equals the eth_getLogs logIndex
+  solana_v1_old_id_lookup: true
+  connection:
+    database_url: "postgres://rome:${POSTGRES_PASSWORD}@postgres:5432/rome"
+    max_connections: 16
+    statement_timeout_sec: 30             # longest one query may run
+
+# Gas price: docs/run-a-chain/04-gas-token.md. "fixed" is for a first run and for a token with no
+# market. With a pool, keep "fixed" as the last fallback:
+#
+#   price_manager:
+#     type: meteora_damm_v2_pool          # or meteora_damm_v1_pool
+#     pool_address: "<POOL_ADDRESS>"      # your gas mint against wrapped SOL
+#     min_price: <LOWEST_TOKENS_PER_SOL>
+#     max_price: <HIGHEST_TOKENS_PER_SOL>
+#     fallback:
+#       type: fixed
+#       price: <TOKENS_PER_SOL>
+price_manager:
+  type: fixed
+  price: ${GAS_TOKENS_PER_SOL}
+
+gas_price_mul: 1.0
+
+priority_fee:
+  enabled: true
+  # cu_price_percentile: 90             # the default
+  max_microlamports: 100000               # cap; your payers pay this
+  min_microlamports: 1
+  poll_interval_ms: 1000
+  per_account: true                       # price from the accounts each transaction writes
+  account_cache_ms: 2000
+  account_timeout_ms: 250
+
+# Sending
+send_waits_for_receipt_ms: 2000           # the receipt is readable when the send returns
+refuse_failed_payload_resubmit: true      # refuse a signed transaction that already failed on chain
+sender_failure_cooldown: false
+iterative_consolidate_high_heap: true
+measure_unlimited_log: true               # needs a raised log limit on your nodes and reject_truncated_logs
+emulate_pre_instructions: true
+solana_v1_sender_bound_id: true
+solana_v1_sender_bound_id_slot: ${START_SLOT}   # the same number as in Hercules
+
+# Reads
+get_logs_max_block_range: 10000
+get_logs_max_block_range_with_address: 100000
+get_logs_max_concurrent: 8
+strict_filters: true
+finalized_safe_tags: true
+refuse_historical_state: true             # Rome keeps no per-block state
+redact_upstream_errors: true              # no URLs or keys in error messages
+redact_keeps_revert_data: true
+redact_panic_payloads: true

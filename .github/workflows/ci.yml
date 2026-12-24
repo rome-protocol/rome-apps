@@ -1,0 +1,190 @@
+# Clippy, release builds and tests of rome-apps, built against its three sibling
+# repositories (rome-sdk, rome-evm and mollusk). The test job runs the rome-apps
+# tests; the siblings' own tests are not run here. The shell scripts of the image
+# and of the run-a-chain kit are checked too.
+#
+# The sibling revisions come from docker/sibling-refs.conf. Nothing here uses a
+# secret, so pull requests from forks run the same jobs.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  # A full build of the workspace must fit the disk of a standard runner.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck docker/*.sh docker/apply_migrations docker/scripts/*.sh
+      # The kit's scripts source env.sh from their own directory.
+      - run: shellcheck -x -P SCRIPTDIR examples/run-a-chain/*.sh
+      - run: docker/scripts/test.sh
+
+  refs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      rome_sdk: ${{ steps.refs.outputs.rome_sdk }}
+      rome_evm: ${{ steps.refs.outputs.rome_evm }}
+      mollusk: ${{ steps.refs.outputs.mollusk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: refs
+        run: |
+          out=$(docker/scripts/resolve-refs.sh docker/sibling-refs.conf)
+          echo "$out" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: refs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy
+            rustflags: ""
+            command: cargo clippy --workspace --all-targets --features ci
+          # The two network builds that are published, with the flags of docker/Dockerfile.
+          - name: build testnet
+            rustflags: -D warnings
+            command: cargo build --release --no-default-features --features testnet
+          - name: build mainnet
+            rustflags: -D warnings
+            command: cargo build --release --no-default-features --features mainnet
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY"
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rome-apps
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/rome-sdk
+          ref: ${{ needs.refs.outputs.rome_sdk }}
+          path: rome-sdk
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/rome-evm
+          ref: ${{ needs.refs.outputs.rome_evm }}
+          path: rome-evm
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/mollusk
+          ref: ${{ needs.refs.outputs.mollusk }}
+          path: mollusk
+          persist-credentials: false
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpq-dev libssl-dev libudev-dev pkg-config protobuf-compiler cmake
+      - name: Install the pinned Rust toolchain
+        working-directory: rome-apps
+        run: rustup toolchain install
+      - name: ${{ matrix.name }}
+        working-directory: rome-apps
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: ${{ matrix.command }}
+
+  test:
+    needs: refs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          # A throwaway database that lives for this job only: it asks for no password.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: >-
+          --shm-size=1g
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Switches on the database and cache tests, which are skipped without these.
+      HERCULES_TEST_DATABASE_URL: postgres://postgres@localhost:55432/postgres
+      VIA_SYNC_TEST_DATABASE_URL: postgres://postgres@localhost:55432/postgres
+      ROME_AUDIT_TEST_PG_ADMIN_URL: postgres://postgres@localhost:55432/postgres
+      ROME_TEST_REDIS_URL: redis://localhost:56379
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY"
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rome-apps
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/rome-sdk
+          ref: ${{ needs.refs.outputs.rome_sdk }}
+          path: rome-sdk
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/rome-evm
+          ref: ${{ needs.refs.outputs.rome_evm }}
+          path: rome-evm
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rome-protocol/mollusk
+          ref: ${{ needs.refs.outputs.mollusk }}
+          path: mollusk
+          persist-credentials: false
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpq-dev libssl-dev libudev-dev pkg-config protobuf-compiler cmake
+      - name: Install the pinned Rust toolchain
+        working-directory: rome-apps
+        run: rustup toolchain install
+      # One test at a time: the database tests share one server, some of them the
+      # same rows, and rome-audit creates a database for every test.
+      - name: Test the workspace
+        working-directory: rome-apps
+        run: cargo test --workspace -- --test-threads=1
+      - name: Disk left
+        if: always()
+        run: df -h /

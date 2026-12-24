@@ -39,6 +39,71 @@ fn is_partial(count: usize, limit: usize) -> bool {
     count >= limit
 }
 
+/// Shortest input the trigram index can serve.
+const MIN_TRGM_LEN: usize = 3;
+
+/// The similarity query used with `search_contains` off. It cannot use the trigram index.
+pub const SEARCH_LEGACY_SQL: &str = "SELECT si.entity_type, si.entity_id, si.display_label, si.weight,
+                tm.kind AS token_kind,
+                similarity(si.display_label, $2) AS sim
+         FROM rome_via.search_index si
+         LEFT JOIN rome_via.token_metadata tm
+           ON tm.chain_id = $1 AND tm.address = lower(si.entity_id)
+         WHERE si.chain_id = $1
+           AND similarity(si.display_label, $2) > 0.05
+         ORDER BY sim DESC, si.weight DESC
+         LIMIT 20";
+
+/// `search_contains`: names holding the input, served by `ix_search_index_trgm`.
+pub const SEARCH_CONTAINS_SQL: &str = "SELECT si.entity_type, si.entity_id, si.display_label, si.weight,
+                tm.kind AS token_kind,
+                similarity(si.display_label, $2) AS sim
+         FROM rome_via.search_index si
+         LEFT JOIN rome_via.token_metadata tm
+           ON tm.chain_id = $1 AND tm.address = lower(si.entity_id)
+         WHERE si.chain_id = $1
+           AND si.display_label ILIKE '%' || $3 || '%' ESCAPE '\\'
+         ORDER BY sim DESC, si.weight DESC
+         LIMIT 20";
+
+/// `search_contains` for an input under three characters: token names only.
+pub const SEARCH_CONTAINS_SHORT_SQL: &str = "SELECT si.entity_type, si.entity_id, si.display_label, si.weight,
+                tm.kind AS token_kind,
+                similarity(si.display_label, $2) AS sim
+         FROM rome_via.search_index si
+         LEFT JOIN rome_via.token_metadata tm
+           ON tm.chain_id = $1 AND tm.address = lower(si.entity_id)
+         WHERE si.chain_id = $1
+           AND si.entity_type = 'token'
+           AND si.display_label ILIKE '%' || $3 || '%' ESCAPE '\\'
+         ORDER BY sim DESC, si.weight DESC
+         LIMIT 20";
+
+/// `search_exact_ids`: a full tx hash, by the primary key of `evm_tx` (the tx must be in a block,
+/// as the tx page requires).
+pub const SEARCH_EXACT_TX_SQL: &str = "SELECT 'tx'::text AS entity_type, et.tx_hash::text AS entity_id,
+                et.tx_hash::text AS display_label, 100 AS weight,
+                NULL::text AS token_kind
+         FROM rome_via.evm_tx et
+         WHERE et.chain_id = $1
+           AND et.tx_hash = $2
+           AND EXISTS (SELECT 1 FROM rome_via.eth_block_txs ebt
+                        WHERE ebt.chain_id = $1 AND ebt.tx_hash = $2)
+         LIMIT 1";
+
+/// `search_exact_ids`: a full address, by the primary key of `search_index`: the token, the
+/// labelled contract and the plain address rows of it, with the label each carries.
+pub const SEARCH_EXACT_ADDRESS_SQL: &str = "SELECT si.entity_type, si.entity_id, si.display_label, si.weight,
+                tm.kind AS token_kind
+         FROM rome_via.search_index si
+         LEFT JOIN rome_via.token_metadata tm
+           ON tm.chain_id = $1 AND tm.address = si.entity_id
+         WHERE si.chain_id = $1
+           AND si.entity_type IN ('token', 'address')
+           AND si.entity_id = $2
+         ORDER BY si.weight DESC
+         LIMIT 20";
+
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
     pub q: String,
@@ -105,20 +170,36 @@ pub async fn search(
     // which equals `token_metadata.address` (stored lowercased; see tokens.rs
     // lookup + metadata worker). Non-token hits get NULL kind. `lower()` guards
     // against any case drift between the search index and the metadata table.
-    let rows = sqlx::query(
-        "SELECT si.entity_type, si.entity_id, si.display_label, si.weight,
-                tm.kind AS token_kind,
-                similarity(si.display_label, $2) AS sim
-         FROM rome_via.search_index si
-         LEFT JOIN rome_via.token_metadata tm
-           ON tm.chain_id = $1 AND tm.address = lower(si.entity_id)
-         WHERE si.chain_id = $1
-           AND similarity(si.display_label, $2) > 0.05
-         ORDER BY sim DESC, si.weight DESC
-         LIMIT 20",
-    )
-    .bind(state.chain_id)
-    .bind(&q)
+    let rows = if let Some(kind) = state
+        .features
+        .search_exact_ids
+        .then(|| exact_kind(&q))
+        .flatten()
+    {
+        // Stored hashes and addresses are lowercase.
+        let sql = match kind {
+            ExactKind::Tx => SEARCH_EXACT_TX_SQL,
+            ExactKind::Address => SEARCH_EXACT_ADDRESS_SQL,
+        };
+        sqlx::query(sql)
+            .bind(state.chain_id)
+            .bind(q.to_ascii_lowercase())
+    } else if state.features.search_contains {
+        // Contains-match through the trigram index, best (closest) match first. `$3` is the
+        // input with LIKE metacharacters escaped. Under three characters the index has no
+        // trigram to serve, so only token names are searched.
+        let sql = if q.chars().count() < MIN_TRGM_LEN {
+            SEARCH_CONTAINS_SHORT_SQL
+        } else {
+            SEARCH_CONTAINS_SQL
+        };
+        sqlx::query(sql)
+            .bind(state.chain_id)
+            .bind(&q)
+            .bind(crate::api::addresses::escape_like(&q))
+    } else {
+        sqlx::query(SEARCH_LEGACY_SQL).bind(state.chain_id).bind(&q)
+    }
     .fetch_all(&mut *tx)
     .await;
 
@@ -142,7 +223,7 @@ pub async fn search(
         }
     };
 
-    let results: Vec<SearchHit> = rows
+    let mut results: Vec<SearchHit> = rows
         .iter()
         .map(|row| {
             let entity_type: String = row.get("entity_type");
@@ -161,7 +242,50 @@ pub async fn search(
         })
         .collect();
 
+    // The header opens the first hit on Enter. With block rows gone from the index
+    // (`search_no_block_rows`), tx hashes and token addresses holding the digits would outrank
+    // the block the user typed, so that block goes first and any indexed twin is dropped.
+    if state.features.search_contains && is_block_number(&q) {
+        results.retain(|h| !(h.entity_type == "block" && h.entity_id == q));
+        results.insert(
+            0,
+            SearchHit {
+                entity_type: "block".into(),
+                entity_id: q.clone(),
+                display_label: format!("Block #{q}"),
+                url: build_url("block", &q),
+                kind: None,
+            },
+        );
+        results.truncate(SEARCH_LIMIT);
+    }
+
     Ok(Json(SearchResults { results, partial }))
+}
+
+/// What a full 0x id is.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ExactKind {
+    Tx,
+    Address,
+}
+
+/// A full 0x tx hash (66 characters) or address (42 characters) of hex digits.
+fn exact_kind(q: &str) -> Option<ExactKind> {
+    let hex = q.strip_prefix("0x").or_else(|| q.strip_prefix("0X"))?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        64 => Some(ExactKind::Tx),
+        40 => Some(ExactKind::Address),
+        _ => None,
+    }
+}
+
+/// All ASCII digits and short enough to be a block number.
+fn is_block_number(q: &str) -> bool {
+    q.len() <= 18 && q.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Build the UI navigation URL for a search hit.
@@ -178,6 +302,35 @@ fn build_url(entity_type: &str, entity_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_number_input() {
+        assert!(is_block_number("1234"));
+        assert!(is_block_number("7"));
+        assert!(!is_block_number("12x4"));
+        assert!(!is_block_number("0x12"));
+        assert!(!is_block_number(&"9".repeat(19)));
+    }
+
+    #[test]
+    fn exact_ids_are_full_hex_hashes_and_addresses_only() {
+        let tx = format!("0x{}", "ab".repeat(32));
+        let addr = format!("0x{}", "Cd".repeat(20));
+        assert_eq!(exact_kind(&tx), Some(ExactKind::Tx));
+        let upper = tx.to_uppercase().replacen("0X", "0x", 1);
+        assert_eq!(exact_kind(&upper), Some(ExactKind::Tx));
+        assert_eq!(exact_kind(&addr), Some(ExactKind::Address));
+        let big_x = format!("0X{}", "ab".repeat(20));
+        assert_eq!(exact_kind(&big_x), Some(ExactKind::Address));
+        assert_eq!(exact_kind(&tx[..65]), None, "one digit short");
+        assert_eq!(exact_kind(&format!("{tx}0")), None, "one digit over");
+        assert_eq!(exact_kind(&addr[..41]), None);
+        assert_eq!(exact_kind(&"ab".repeat(20)), None, "no 0x");
+        let not_hex = format!("0x{}g", "a".repeat(39));
+        assert_eq!(exact_kind(&not_hex), None, "not hex");
+        assert_eq!(exact_kind(""), None);
+        assert_eq!(exact_kind("0x"), None);
+    }
 
     #[test]
     fn build_url_tx() {

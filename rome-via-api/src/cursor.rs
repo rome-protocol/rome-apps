@@ -26,6 +26,15 @@ pub struct BlockCursor {
     pub last_number: i64,
 }
 
+/// Cursor for the EVM-block list (keyed by `(slot, slot_block_idx)` descending): the last block
+/// returned, so the next page starts below it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvmBlockCursor {
+    pub chain_id: i64,
+    pub last_slot: i64,
+    pub last_idx: i32,
+}
+
 /// Cursor for transaction list pagination (keyed by slot + tx_idx descending).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TxCursor {
@@ -47,6 +56,35 @@ pub struct AuditCursor {
     pub last_tx_idx: i32,
     /// `log_index` of the last event within that tx.
     pub last_log_idx: i32,
+}
+
+/// Cursor for the address list (keyed by `(tx_count DESC, address ASC)`): the last row returned,
+/// so the next page starts after it. Used with `[features] addresses_keyset`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AddressCursor {
+    pub chain_id: i64,
+    /// `tx_count` of the last address returned.
+    pub last_tx_count: i64,
+    /// The last address returned (lowercase hex).
+    pub last_address: String,
+}
+
+/// Cursor for the Solgate transfer list (keyed by `(slot, log index, tx hash)` descending): the last
+/// row returned, so the next page starts below it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BridgeTransferCursor {
+    pub chain_id: i64,
+    pub last_slot: i64,
+    pub last_log_idx: i32,
+    pub last_tx: String,
+}
+
+/// Cursor for the Solgate address list (keyed by `(last activity slot, address)` descending).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BridgeAddressCursor {
+    pub chain_id: i64,
+    pub last_slot: i64,
+    pub last_address: String,
 }
 
 /// Encode a serializable payload as a signed cursor token.
@@ -101,6 +139,27 @@ mod tests {
     const SECRET: &[u8] = b"test-secret-key";
 
     #[test]
+    fn bridge_cursors_roundtrip_and_are_not_interchangeable() {
+        let t = BridgeTransferCursor {
+            chain_id: 200010,
+            last_slot: 529_000_000,
+            last_log_idx: 3,
+            last_tx: "0xabc".to_string(),
+        };
+        let token = encode(&t, SECRET).unwrap();
+        assert_eq!(decode::<BridgeTransferCursor>(&token, SECRET).unwrap(), t);
+        assert!(decode::<BridgeAddressCursor>(&token, SECRET).is_err(), "a transfer cursor is not an address cursor");
+        let a = BridgeAddressCursor {
+            chain_id: 200010,
+            last_slot: 529_000_000,
+            last_address: "0x01".to_string(),
+        };
+        let token = encode(&a, SECRET).unwrap();
+        assert_eq!(decode::<BridgeAddressCursor>(&token, SECRET).unwrap(), a);
+        assert!(decode::<BridgeTransferCursor>(&token, SECRET).is_err());
+    }
+
+    #[test]
     fn block_cursor_roundtrip() {
         let cursor = BlockCursor {
             chain_id: 121220,
@@ -108,6 +167,18 @@ mod tests {
         };
         let token = encode(&cursor, SECRET).expect("encode should succeed");
         let decoded: BlockCursor = decode(&token, SECRET).expect("decode should succeed");
+        assert_eq!(cursor, decoded);
+    }
+
+    #[test]
+    fn evm_block_cursor_roundtrip() {
+        let cursor = EvmBlockCursor {
+            chain_id: 200010,
+            last_slot: 522_206_241,
+            last_idx: 0,
+        };
+        let token = encode(&cursor, SECRET).expect("encode should succeed");
+        let decoded: EvmBlockCursor = decode(&token, SECRET).expect("decode should succeed");
         assert_eq!(cursor, decoded);
     }
 
@@ -134,6 +205,27 @@ mod tests {
         let token = encode(&cursor, SECRET).expect("encode should succeed");
         let decoded: AuditCursor = decode(&token, SECRET).expect("decode should succeed");
         assert_eq!(cursor, decoded);
+    }
+
+    #[test]
+    fn address_cursor_roundtrip_and_tamper() {
+        let cursor = AddressCursor {
+            chain_id: 200010,
+            last_tx_count: 42,
+            last_address: "0x000000000000000000000000000000000000b001".to_string(),
+        };
+        let token = encode(&cursor, SECRET).expect("encode");
+        assert_eq!(decode::<AddressCursor>(&token, SECRET).expect("decode"), cursor);
+        // An altered payload under the old signature, and a token signed with another secret.
+        let (payload, sig) = token.split_once('.').unwrap();
+        let altered = encode(&AddressCursor { last_tx_count: 41, ..cursor.clone() }, SECRET).unwrap();
+        let altered_payload = altered.split_once('.').unwrap().0;
+        assert!(decode::<AddressCursor>(&format!("{altered_payload}.{sig}"), SECRET).is_err());
+        assert!(decode::<AddressCursor>(&format!("{payload}x.{sig}"), SECRET).is_err());
+        assert!(decode::<AddressCursor>(&token, b"wrong-secret").is_err());
+        // A token of another kind does not decode as an address cursor.
+        let other = encode(&BlockCursor { chain_id: 1, last_number: 2 }, SECRET).unwrap();
+        assert!(decode::<AddressCursor>(&other, SECRET).is_err());
     }
 
     #[test]

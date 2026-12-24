@@ -189,6 +189,7 @@ fn map_eth_tx(tx: &Value, receipt: &Value, foreign_chain_id: i64) -> Tx {
         // Foreign-chain fallback has no local contract_labels row to draw from.
         to_label: None,
         to_label_detail: None,
+        to_app_name: None,
         // Decoded transfers are a local-DB (detail-endpoint) concern; the
         // foreign-RPC fallback does not decode them.
         transfers: vec![],
@@ -200,6 +201,7 @@ fn map_eth_tx(tx: &Value, receipt: &Value, foreign_chain_id: i64) -> Tx {
         cpi_program: None,
         cpi_program_label: None,
         cpi_instruction: None,
+        cpi_detail: None,
         // Foreign-chain fallback doesn't decode `nonce`; derivation is a
         // local-DB (rows_to_txs / get_tx_internal) concern only.
         contract_address: None,
@@ -207,6 +209,8 @@ fn map_eth_tx(tx: &Value, receipt: &Value, foreign_chain_id: i64) -> Tx {
         // Foreign-chain fallback doesn't decode revert reasons; a foreign
         // Proxy's own explorer is authoritative for that.
         revert_reason: None,
+        nonce: None,
+        tx_index: None,
     }
 }
 

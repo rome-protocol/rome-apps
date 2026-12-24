@@ -34,6 +34,11 @@ pub struct BatchingConfig {
     /// it to absorb deeper bursts before backpressure latency kicks in. Default 1024.
     #[serde(default = "default_intake_capacity")]
     pub intake_capacity: usize,
+    /// Extra attempts for a pack-path account read that fails with an HTTP
+    /// 502/503/504 or a connection reset/refused. `0` (default) = off. The SDK
+    /// clamps this to 3.
+    #[serde(default)]
+    pub account_read_retries: u32,
 }
 
 fn default_max_pack_size() -> usize {
@@ -72,6 +77,7 @@ impl BatchingConfig {
             // Union-gate account ceiling is a protocol constant (v1 composer),
             // not an operator knob — no config field for it.
             max_accounts: caps.max_accounts,
+            account_read_retries: self.account_read_retries,
         }
     }
 }
@@ -89,6 +95,15 @@ mod tests {
         assert_eq!(c.pack_concurrency, 1);
         assert_eq!(c.pack_fill_timeout_ms, 0);
         assert_eq!(c.intake_capacity, 1024);
+        assert_eq!(c.account_read_retries, 0, "off by default");
+    }
+
+    #[test]
+    fn account_read_retries_passes_through_to_pack_limits() {
+        let c: BatchingConfig = serde_json::from_str(r#"{"account_read_retries": 2}"#).unwrap();
+        assert_eq!(c.to_pack_limits().account_read_retries, 2);
+        let off: BatchingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(off.to_pack_limits().account_read_retries, 0);
     }
 
     #[test]
@@ -111,6 +126,7 @@ mod tests {
             pack_concurrency: 1,
             pack_fill_timeout_ms: 5,
             intake_capacity: 1024,
+            account_read_retries: 0,
         };
         let l = c.to_pack_limits();
         let caps = PackLimits::solana();
@@ -129,6 +145,7 @@ mod tests {
             pack_concurrency: 2,
             pack_fill_timeout_ms: 10,
             intake_capacity: 2048,
+            account_read_retries: 0,
         };
         let l = c.to_pack_limits();
         assert_eq!(l.max_count, 3);

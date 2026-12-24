@@ -27,8 +27,12 @@ use tracing::{debug, info, warn};
 
 /// Select creation-tx candidates after the cursor: `to = NULL` with init code,
 /// joined to eth_block_txs for the slot keyset. Ordered so the cursor advances
-/// monotonically. The `ix_evm_tx_to (chain_id, to_addr)` index serves the NULL
-/// predicate; the created set is small (hundreds), so this is cheap.
+/// monotonically. The creation set is small (hundreds); the `creations_index` task
+/// (`[features] creations_index_repair`, not a migration) builds the partial index
+/// `ix_rv_evm_tx_creations (chain_id, tx_hash) WHERE to_addr IS NULL AND input_len > 0` that
+/// holds exactly that set (without it, the NULL predicate is served by
+/// `ix_evm_tx_to (chain_id, to_addr)`, which holds every recipient). The query text does not
+/// depend on the index.
 fn creation_candidates_sql() -> &'static str {
     r#"
     SELECT ebt.slot_number, et.tx_hash, COALESCE(et.from_addr, et.from_address) AS from_addr
@@ -47,8 +51,12 @@ fn creation_candidates_sql() -> &'static str {
 /// Extract `(created_address, creator)` from an `eth_getTransactionReceipt`
 /// result. `None` when the tx created no contract (`contractAddress` null/empty)
 /// or the shape is unexpected. Both lowercased to match how addresses are
-/// stored. Pure — unit-tested.
-fn parse_creation(result: &serde_json::Value) -> Option<(String, String)> {
+/// stored. With `successful_only`, a receipt whose status is not `0x1` is skipped. Pure.
+fn parse_creation(result: &serde_json::Value, successful_only: bool) -> Option<(String, String)> {
+    // `[features] creation_details`: a deploy that did not succeed names no contract.
+    if successful_only && result.get("status").and_then(|s| s.as_str()) != Some("0x1") {
+        return None;
+    }
     let ca = result.get("contractAddress")?.as_str()?.trim();
     if ca.is_empty() || ca == "0x" {
         return None;
@@ -99,6 +107,7 @@ pub async fn run(
     proxy_url: String,
     poll_interval: Duration,
     batch_size: i64,
+    successful_only: bool,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -171,7 +180,7 @@ pub async fn run(
                     continue;
                 }
             };
-            let Some((created, creator)) = parse_creation(&result) else {
+            let Some((created, creator)) = parse_creation(&result, successful_only) else {
                 // to=NULL + init code but the receipt reports no contractAddress
                 // (e.g. a reverted deploy). Nothing to record.
                 continue;
@@ -254,7 +263,7 @@ mod tests {
             "status": "0x1"
         });
         assert_eq!(
-            parse_creation(&r),
+            parse_creation(&r, false),
             Some((
                 "0x9e43411436492188def8bffcb7f869dc77516b2c".to_string(),
                 "0x7283ed89f1aeba4a4d024b6bc0c29659f85d4444".to_string()
@@ -263,15 +272,39 @@ mod tests {
     }
 
     #[test]
+    fn successful_only_skips_a_failed_or_statusless_receipt() {
+        let ok = serde_json::json!({ "contractAddress": "0x9e43411436492188def8bffcb7f869dc77516b2c", "from": "0xabc", "status": "0x1" });
+        let failed = serde_json::json!({ "contractAddress": "0x9e43411436492188def8bffcb7f869dc77516b2c", "from": "0xabc", "status": "0x0" });
+        let none = serde_json::json!({ "contractAddress": "0x9e43411436492188def8bffcb7f869dc77516b2c", "from": "0xabc" });
+        assert!(parse_creation(&ok, true).is_some());
+        assert_eq!(parse_creation(&failed, true), None);
+        assert_eq!(parse_creation(&none, true), None);
+        // Off: any receipt with a contractAddress, as before.
+        assert!(parse_creation(&failed, false).is_some());
+        assert!(parse_creation(&none, false).is_some());
+    }
+
+    #[test]
     fn parse_creation_none_when_no_contract_created() {
         // A plain call receipt: contractAddress is null.
         let r = serde_json::json!({ "contractAddress": serde_json::Value::Null, "from": "0xabc" });
-        assert_eq!(parse_creation(&r), None);
+        assert_eq!(parse_creation(&r, false), None);
         let r2 = serde_json::json!({ "contractAddress": "0x", "from": "0xabc" });
-        assert_eq!(parse_creation(&r2), None);
+        assert_eq!(parse_creation(&r2, false), None);
         // Missing from.
         let r3 = serde_json::json!({ "contractAddress": "0x9e43411436492188def8bffcb7f869dc77516b2c" });
-        assert_eq!(parse_creation(&r3), None);
+        assert_eq!(parse_creation(&r3, false), None);
+    }
+
+    /// The creations index (built by `creations_index`) must carry exactly the predicate of the
+    /// candidate query, or the planner cannot use it.
+    #[test]
+    fn creations_index_matches_the_candidate_query() {
+        use crate::workers::creations_index::CREATE_SQL;
+        assert!(CREATE_SQL.contains("ON rome_via.evm_tx (chain_id, tx_hash)"), "{CREATE_SQL}");
+        assert!(CREATE_SQL.contains("WHERE to_addr IS NULL AND input_len > 0"), "{CREATE_SQL}");
+        let q = creation_candidates_sql();
+        assert!(q.contains("et.to_addr IS NULL") && q.contains("et.input_len > 0"), "{q}");
     }
 
     #[test]

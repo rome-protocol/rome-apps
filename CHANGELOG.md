@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.9.0]
+
+Proxy, Hercules and the Rome Via services brought level with the current Rome deployments.
+Built with `rome-sdk` v0.9.0, `mollusk` v0.9.0 and `rome-evm` at `5ae501d`. Every new setting is
+off or unset by default.
+
+### Added
+- **proxy**: query limits for logs (`get_logs_max_block_range_with_address`,
+  `get_logs_max_concurrent`) and `strict_filters`; `finalized_safe_tags`;
+  `send_waits_for_receipt_ms`; error and panic-payload redaction (`redact_upstream_errors`,
+  `redact_keeps_revert_data`, `redact_panic_payloads`).
+- **proxy**: failed-on-chain guards (`refuse_failed_payload_resubmit`,
+  `sender_failure_cooldown`) and `refuse_historical_state`.
+- **proxy**: `opts.preInstructions` for `rome_emulateCallAccounts` and
+  `rome_composeExternalDepositV1`, with limit profiles (`emulate_pre_instructions`).
+- **proxy**: gas-price sources `atlas_book`, `rome_dex_pool` and `fixed`, with `fallback` chains;
+  Solana RPC failover; `solana.single_account_reads_via_multiple`; `measure_unlimited_log`;
+  batching `account_read_retries` and a packer lane that survives a panic.
+- **proxy**: sender-bound EVM tx ids for Solana-wallet transactions
+  (`solana_v1_sender_bound_id`); the compose methods return `evmTxHash`.
+- **hercules**: the indexer settings of `rome-sdk` v0.9.0 (per-instruction results, CPI'd Rome
+  calls, log checks, one signature row per EVM transaction, finalization and head-slot options).
+- **rome-via**: Solgate bridge statistics, token-pair and issuer pages; verified contracts,
+  decoded logs and input, balance changes; activity stats, EVM block list, apps tabs; contract,
+  address and search list options; data-correctness checks; background index builds. Each
+  feature has its own switch ([`docs/VIA_SETTINGS.md`](docs/VIA_SETTINGS.md)).
+- **rome-via-sync**: migrations `0021` and `0022`, needed before Hercules
+  `one_leg_per_evm_tx`; with it, turn on `scope_shared_sol_tx` in `rome-via-enrich`.
+- A guide to running your own Rome chain ([`docs/run-a-chain`](docs/run-a-chain/README.md)) and
+  its Docker Compose starter kit ([`examples/run-a-chain`](examples/run-a-chain/README.md)):
+  config templates, a preflight check (with `--mint` to check a gas mint before registration)
+  and a smoke test.
+- **CI**: a workflow that runs clippy, the testnet and mainnet builds and the tests (with
+  PostgreSQL and Redis) against the sibling revisions named in `docker/sibling-refs.conf`.
+- **Container image**: built from the public sources and published for each release tag as
+  `ghcr.io/rome-protocol/rome-apps:<version>-testnet` and `<version>-mainnet`, with build
+  provenance; the Solana CLI in it comes from Anza's release, checked against its SHA-256.
+  `cli/docker-compose.yml` has no default image any more: set `ROME_APPS_IMAGE`.
+- Issue templates for bug reports and feature requests.
+- `VERSION` files for the proxy, hercules and cli services.
+- `SECURITY.md` and `CONTRIBUTING.md`.
+
 ### Removed
 - **op-geth deployment mode**: the hybrid op-geth / Engine API deployment and the Rhea
   mempool relay service are retired. Single-state mode, with the Proxy as the JSON-RPC
@@ -46,8 +88,3 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   for the polling task to populate `first_available_slot`, and `StandaloneIndexer` starts
   the block loader before the rollup indexer. Initial-probe failures are now logged
   explicitly.
-
-### Added
-- Issue templates for bug reports and feature requests.
-- `VERSION` files for the proxy, hercules and cli services.
-- `SECURITY.md` and `CONTRIBUTING.md`.

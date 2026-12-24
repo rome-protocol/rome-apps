@@ -38,6 +38,21 @@
 /// The pure mapping (mint-present + mint-owner → kind) is [`classify_kind`],
 /// unit-tested below.
 ///
+/// # Unknown owner is not SPL (`[features] wrapper_kind_no_guess`)
+///
+/// The `SPL` floor above is persisted, and a persisted `kind` is never probed
+/// again (the poll predicate is `kind IS NULL`). A wrapper is probed within
+/// seconds of its creation, when its mint may not yet be readable at the RPC's
+/// default (finalized) commitment, or the RPC may fail: `getAccountInfo` gives
+/// `value: null` or an error, the owner is `None`, and a Token-2022 wrapper is
+/// stored as `SPL` for good. Two explorers reading the same chain then disagree
+/// per token, in either direction.
+/// With the switch on, an unreadable owner stores `kind = NULL` instead, retried
+/// every [`KIND_RETRY_SECS`] (`poll_sql`), and a one-time pass at worker start
+/// ([`reconcile_kinds`]) re-reads the owner of every stored `SPL` / `Token-2022`
+/// wrapper and corrects the ones whose owner program says otherwise. Off: both
+/// are as before.
+///
 /// # Token provenance — the mint (`token_metadata.mint`)
 ///
 /// When a token IS a wrapper, `mint_id()` returns its underlying Solana mint as
@@ -96,6 +111,31 @@ const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 /// Solana Token-2022 program id (mint owner for Token-2022 mints).
 const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
+/// Seconds between re-probes of a wrapper whose mint owner could not be read
+/// (`[features] wrapper_kind_no_guess`).
+pub const KIND_RETRY_SECS: i64 = 300;
+
+/// Poll predicate of the metadata worker. `kind_no_guess` off: the original
+/// text. On: a row with `kind IS NULL` is picked again only `$3` seconds after
+/// its last write, so a mint that never becomes readable does not re-probe on
+/// every poll and cannot crowd out other rows.
+pub fn poll_sql(kind_no_guess: bool) -> &'static str {
+    if kind_no_guess {
+        "SELECT address
+             FROM rome_via.token_metadata
+             WHERE chain_id = $1
+               AND (name IS NULL OR gated IS NULL
+                    OR (kind IS NULL AND updated_at < NOW() - make_interval(secs => $3)))
+             LIMIT $2"
+    } else {
+        "SELECT address
+             FROM rome_via.token_metadata
+             WHERE chain_id = $1
+               AND (name IS NULL OR kind IS NULL OR gated IS NULL)
+             LIMIT $2"
+    }
+}
+
 pub async fn run(
     pool: PgPool,
     chain_id: i64,
@@ -103,11 +143,21 @@ pub async fn run(
     solana_rpc_url: String,
     poll_interval: Duration,
     batch_size: i64,
+    kind_no_guess: bool,
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent("rome-via-enrich/0.1")
         .build()?;
+
+    if kind_no_guess {
+        match reconcile_kinds(&pool, chain_id, &client, &solana_rpc_url).await {
+            Ok((checked, fixed)) => {
+                tracing::info!(checked, fixed, "token kind reconcile done");
+            }
+            Err(e) => warn!(error = %e, "token kind reconcile failed"),
+        }
+    }
 
     loop {
         // Find tokens that still need enrichment. `name IS NULL` catches
@@ -115,18 +165,9 @@ pub async fn run(
         // `kind IS NULL` is the re-poll path for the F6 kind backfill (operator
         // NULLs the column to force re-classification of already-named rows —
         // see the module doc "Backfill of existing rows").
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT address
-             FROM rome_via.token_metadata
-             WHERE chain_id = $1
-               AND (name IS NULL OR kind IS NULL OR gated IS NULL)
-             LIMIT $2",
-        )
-        .bind(chain_id)
-        .bind(batch_size)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+        let query = sqlx::query_as::<_, (String,)>(poll_sql(kind_no_guess)).bind(chain_id).bind(batch_size);
+        let query = if kind_no_guess { query.bind(KIND_RETRY_SECS as f64) } else { query };
+        let rows: Vec<(String,)> = query.fetch_all(&pool).await.unwrap_or_default();
 
         for (address,) in rows {
             let name = eth_call_string(&client, &proxy_url, &address, "0x06fdde03").await;
@@ -146,7 +187,11 @@ pub async fn run(
                 Some(m) => fetch_mint_owner(&client, &solana_rpc_url, m).await,
                 None => None,
             };
-            let kind = classify_kind(mint_b32.as_deref(), mint_owner.as_deref());
+            let kind: Option<&'static str> = if kind_no_guess {
+                classify_kind_strict(mint_b32.as_deref(), mint_owner.as_deref())
+            } else {
+                Some(classify_kind(mint_b32.as_deref(), mint_owner.as_deref()))
+            };
 
             // Provenance: the underlying Solana mint, base58. A wrapper's
             // `mint_id()` returns its bytes32 mint; a plain ERC-20 reverts (→
@@ -224,7 +269,9 @@ pub async fn run(
             .await;
 
             match res {
-                Ok(_) => debug!(%address, kind, "fetched token metadata"),
+                Ok(_) => {
+                    debug!(%address, kind = kind.unwrap_or("unclassified"), "fetched token metadata")
+                }
                 Err(e) => warn!(%address, error = %e, "failed to store token metadata"),
             }
         }
@@ -267,6 +314,77 @@ pub fn classify_kind(mint_id: Option<&str>, mint_owner: Option<&str>) -> &'stati
         // Wrapper, but owner unknown / unexpected — conservative SPL default.
         _ => "SPL",
     }
+}
+
+/// [`classify_kind`] without the guess (`[features] wrapper_kind_no_guess`): a
+/// wrapper whose mint owner could not be read is `None` (store NULL, retry), not
+/// `SPL`. A non-wrapper is still `ERC-20`, and a readable owner maps as before
+/// (an owner that is neither token program keeps the `SPL` answer).
+pub fn classify_kind_strict(
+    mint_id: Option<&str>,
+    mint_owner: Option<&str>,
+) -> Option<&'static str> {
+    let is_wrapper = matches!(mint_id, Some(m) if !is_zero_bytes32(m));
+    if is_wrapper && mint_owner.is_none() {
+        return None;
+    }
+    Some(classify_kind(mint_id, mint_owner))
+}
+
+/// The kind a stored wrapper row should have, or `None` to leave it. Only a
+/// readable owner that is one of the two token programs and disagrees with the
+/// stored kind changes anything.
+pub fn repair_kind(stored: &str, mint_owner: Option<&str>) -> Option<&'static str> {
+    let wanted = match mint_owner {
+        Some(o) if o == TOKEN_2022_PROGRAM_ID => "Token-2022",
+        Some(o) if o == TOKEN_PROGRAM_ID => "SPL",
+        _ => return None,
+    };
+    (stored != wanted).then_some(wanted)
+}
+
+/// One pass over the stored wrappers (`mint` set, kind `SPL` or `Token-2022`):
+/// read each distinct mint's owner program once and correct the rows whose kind
+/// disagrees ([`repair_kind`]). Only `kind` and `updated_at` are written, and
+/// only on a disagreement. Returns (rows checked, rows corrected).
+pub async fn reconcile_kinds(
+    pool: &PgPool,
+    chain_id: i64,
+    client: &reqwest::Client,
+    solana_rpc_url: &str,
+) -> anyhow::Result<(usize, usize)> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT address, mint, kind
+         FROM rome_via.token_metadata
+         WHERE chain_id = $1 AND mint IS NOT NULL AND kind IN ('SPL', 'Token-2022')",
+    )
+    .bind(chain_id)
+    .fetch_all(pool)
+    .await?;
+    let mut owners: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut fixed = 0;
+    for (address, mint, kind) in &rows {
+        if !owners.contains_key(mint) {
+            let owner = fetch_mint_owner_b58(client, solana_rpc_url, mint).await;
+            owners.insert(mint.clone(), owner);
+        }
+        let Some(new_kind) = repair_kind(kind, owners[mint].as_deref()) else { continue };
+        let res = sqlx::query(
+            "UPDATE rome_via.token_metadata SET kind = $3, updated_at = NOW()
+             WHERE chain_id = $1 AND address = $2 AND kind = $4",
+        )
+        .bind(chain_id)
+        .bind(address)
+        .bind(new_kind)
+        .bind(kind)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            fixed += 1;
+            tracing::info!(%address, from = %kind, to = new_kind, "token kind corrected");
+        }
+    }
+    Ok((rows.len(), fixed))
 }
 
 /// Resolve the `name` value to persist for a probed token, negative-caching a
@@ -357,6 +475,15 @@ async fn fetch_mint_owner(
     mint_b32_hex: &str,
 ) -> Option<String> {
     let mint_b58 = bytes32_hex_to_base58(mint_b32_hex)?;
+    fetch_mint_owner_b58(client, solana_rpc_url, &mint_b58).await
+}
+
+/// [`fetch_mint_owner`] for a base58 mint (the stored `token_metadata.mint`).
+pub async fn fetch_mint_owner_b58(
+    client: &reqwest::Client,
+    solana_rpc_url: &str,
+    mint_b58: &str,
+) -> Option<String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -402,7 +529,7 @@ pub async fn eth_call_string_public(
 }
 
 /// Call a view function that returns a `uint8` (decimals).
-async fn eth_call_uint8(
+pub(crate) async fn eth_call_uint8(
     client: &reqwest::Client,
     proxy_url: &str,
     contract: &str,
@@ -534,19 +661,33 @@ fn base58_encode(input: &[u8]) -> String {
 }
 
 /// Raw eth_call JSON-RPC request. Returns the hex result string, or None on error.
-async fn eth_call_raw(
+pub(crate) async fn eth_call_raw(
     client: &reqwest::Client,
     proxy_url: &str,
     contract: &str,
     data: &str,
 ) -> Option<String> {
+    eth_call_raw_at(client, proxy_url, contract, data, None).await
+}
+
+/// [`eth_call_raw`] at a block: `Some(n)` reads the state after block `n` (hex tag), `None` reads
+/// "latest". The proxy answers a past block only within its window of the head; a refused call is
+/// a JSON-RPC error and returns `None`.
+pub(crate) async fn eth_call_raw_at(
+    client: &reqwest::Client,
+    proxy_url: &str,
+    contract: &str,
+    data: &str,
+    block: Option<u64>,
+) -> Option<String> {
+    let tag = block.map_or_else(|| "latest".to_string(), |n| format!("{n:#x}"));
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "eth_call",
         "params": [
             { "to": contract, "data": data },
-            "latest"
+            tag
         ]
     });
 
@@ -753,6 +894,61 @@ mod tests {
             classify_kind(Some(mint), Some("SomeOtherProgram1111111111111111111111111111")),
             "SPL"
         );
+    }
+
+    // ── wrapper_kind_no_guess ───────────────────────────────────────────────────
+
+    const A_MINT: &str = "0x3b442cb3912157f13a933d0134282d032b5ffecd01a2dbf1b7790608df002ea7";
+
+    /// A wrapper whose owner could not be read is unclassified, not SPL (the bug:
+    /// a Token-2022 wrapper probed before its mint was readable stored SPL for good).
+    #[test]
+    fn strict_wrapper_owner_unreadable_is_none() {
+        assert_eq!(classify_kind_strict(Some(A_MINT), None), None);
+        // The legacy classifier still guesses SPL for the same input.
+        assert_eq!(classify_kind(Some(A_MINT), None), "SPL");
+    }
+
+    /// Everything else is as `classify_kind`.
+    #[test]
+    fn strict_matches_legacy_when_nothing_is_unknown() {
+        let zero = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        let other = Some("SomeOtherProgram1111111111111111111111111111");
+        for (mint, owner) in [
+            (None, None),
+            (None, Some(TOKEN_PROGRAM_ID)),
+            (Some(zero), None),
+            (Some(A_MINT), Some(TOKEN_PROGRAM_ID)),
+            (Some(A_MINT), Some(TOKEN_2022_PROGRAM_ID)),
+            (Some(A_MINT), other),
+        ] {
+            assert_eq!(classify_kind_strict(mint, owner), Some(classify_kind(mint, owner)));
+        }
+        assert_eq!(classify_kind_strict(None, None), Some("ERC-20"));
+        assert_eq!(classify_kind_strict(Some(A_MINT), Some(TOKEN_2022_PROGRAM_ID)), Some("Token-2022"));
+    }
+
+    /// Reconcile changes a row only on a readable, disagreeing token-program owner.
+    #[test]
+    fn repair_kind_only_on_a_readable_disagreement() {
+        assert_eq!(repair_kind("SPL", Some(TOKEN_2022_PROGRAM_ID)), Some("Token-2022"));
+        assert_eq!(repair_kind("Token-2022", Some(TOKEN_PROGRAM_ID)), Some("SPL"));
+        assert_eq!(repair_kind("SPL", Some(TOKEN_PROGRAM_ID)), None);
+        assert_eq!(repair_kind("Token-2022", Some(TOKEN_2022_PROGRAM_ID)), None);
+        assert_eq!(repair_kind("SPL", None), None);
+        assert_eq!(repair_kind("Token-2022", None), None);
+        assert_eq!(repair_kind("SPL", Some("SomeOtherProgram1111111111111111111111111111")), None);
+    }
+
+    /// Off keeps today's predicate text; on drops the bare `kind IS NULL` and
+    /// throttles it.
+    #[test]
+    fn poll_sql_off_is_the_original_and_on_throttles_unclassified() {
+        assert!(poll_sql(false).contains("name IS NULL OR kind IS NULL OR gated IS NULL"));
+        assert!(!poll_sql(false).contains("$3"));
+        let on = poll_sql(true);
+        assert!(!on.contains("OR kind IS NULL OR"));
+        assert!(on.contains("kind IS NULL AND updated_at < NOW() - make_interval(secs => $3)"));
     }
 
     // ── name_to_persist: negative-cache reachable-but-unnamed tokens ──────────

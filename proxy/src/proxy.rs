@@ -1,5 +1,6 @@
 use crate::api::{EthServer, RomeServer};
 use crate::batcher::Batcher;
+use crate::guards::{FailureGuardConfig, FailureGuards, GuardTarget};
 use crate::metrics::MetricsMiddleware;
 use anyhow::Context;
 use ethers::types::{Address, H256};
@@ -37,6 +38,8 @@ pub(crate) enum FilterState {
     /// Log filter — tracks the block at which it was installed and the last polled block.
     Logs {
         from_block: u64,
+        /// The filter's `toBlock`. Read only with `strict_filters` on.
+        to_bound: crate::filters::LogBound,
         last_block: u64,
         addresses: Vec<Address>,
         topics: Vec<Option<Vec<H256>>>,
@@ -64,6 +67,9 @@ pub(crate) const FILTER_TTL: Duration = Duration::from_secs(300);
 pub(crate) struct Filter {
     pub(crate) state: FilterState,
     pub(crate) last_touched: Instant,
+    /// Held for the whole of one poll (`strict_filters`), so two polls of one
+    /// filter never read the same range.
+    pub(crate) poll: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Evict filters idle past `ttl`. Pure over the map so it is unit-testable
@@ -89,7 +95,14 @@ pub(crate) fn insert_bounded_filter(
         return None; // fail-closed: refuse rather than grow past the cap
     }
     let id = counter.fetch_add(1, Ordering::Relaxed);
-    map.insert(id, Filter { state, last_touched: now });
+    map.insert(
+        id,
+        Filter {
+            state,
+            last_touched: now,
+            poll: Arc::new(tokio::sync::Mutex::new(())),
+        },
+    );
     Some(id)
 }
 
@@ -129,6 +142,41 @@ pub struct Proxy {
     /// over-span queries get the standard -32005 paginate-please error
     /// instead of fanning a chain-history scan into the storage layer.
     pub(crate) get_logs_max_block_range: Option<u64>,
+    /// Failed-on-chain guards (see [`crate::guards`]). **Default-off**: with
+    /// both switches off every call is a no-op and nothing is decoded or stored.
+    pub(crate) guards: FailureGuards,
+    /// `redact_upstream_errors`: **default-off** (`None`). When `Some`, the RPC
+    /// middleware rewrites every error response (see [`crate::redact`]).
+    pub(crate) redactor: Option<crate::redact::Redactor>,
+    /// `finalized_safe_tags`: **default-off**. When true, `eth_getLogs` and
+    /// `eth_newFilter` resolve `finalized` / `safe` through the SDK; when false
+    /// they are treated as `latest`, as before.
+    pub(crate) finalized_safe_tags: bool,
+    /// `get_logs_max_block_range_with_address`: **default-off** (`None`). When
+    /// `Some`, a query that names an address uses this span cap instead of
+    /// `get_logs_max_block_range`; queries with no address keep the old cap.
+    pub(crate) get_logs_max_block_range_with_address: Option<u64>,
+    /// `send_waits_for_receipt_ms`: **default-off** (`0`). When > 0, a successful
+    /// `eth_sendRawTransaction` waits up to this many milliseconds for the
+    /// receipt to be readable before it returns the hash (see
+    /// [`wait_for_receipt`]). 0 = no wait and no extra read.
+    pub(crate) send_waits_for_receipt_ms: u64,
+    /// `get_logs_max_concurrent`: **default-off** (`None`). When `Some`, at most
+    /// that many log queries run at once; one more is refused at once with
+    /// -32005 `too many concurrent log queries, retry`.
+    pub(crate) get_logs_limiter: Option<Arc<tokio::sync::Semaphore>>,
+    /// `strict_filters`: **default-off**. When true, filters keep `toBlock`,
+    /// polls commit their cursor only after a good read, and polled spans are
+    /// capped (see [`crate::filters`]).
+    pub(crate) strict_filters: bool,
+    /// `emulate_pre_instructions`: **default-off** (`None`). `Some` only when the
+    /// switch is on; built once at start-up: the built-in default profile and the
+    /// configured named profiles (their allowlists share one program cache).
+    /// `None` refuses any non-empty `opts.preInstructions`.
+    pub(crate) pre_ix: Option<crate::api::PreIxSet>,
+    /// `refuse_historical_state`: **default-off** (`None`). `Some` only when the
+    /// switch is on; state reads naming a block older than the window are refused.
+    pub(crate) historical_state: Option<Arc<crate::historical::HistoricalState>>,
 }
 
 impl Proxy {
@@ -139,7 +187,7 @@ impl Proxy {
     /// Internal startup wires through [`Self::new_with_bundler`] directly.
     #[allow(dead_code)] // public API; no in-crate callers post JB6 wiring
     pub fn new(rome_evm_client: Arc<RomeEVMClient>) -> Self {
-        Self::new_with_bundler(rome_evm_client, None, None, None, None)
+        Self::new_with_bundler(rome_evm_client, None, None, None, None, FailureGuardConfig::default())
     }
 
     /// Create a new instance of the [Proxy] with optional Jito bundle
@@ -152,6 +200,7 @@ impl Proxy {
         read_pool: Option<Arc<crate::read_pool::ReadPool>>,
         batcher: Option<Batcher>,
         get_logs_max_block_range: Option<u64>,
+        guard_cfg: FailureGuardConfig,
     ) -> Self {
         Self {
             rome_evm_client,
@@ -161,6 +210,126 @@ impl Proxy {
             read_pool,
             batcher,
             get_logs_max_block_range,
+            guards: FailureGuards::new(guard_cfg),
+            redactor: None,
+            finalized_safe_tags: false,
+            get_logs_max_block_range_with_address: None,
+            send_waits_for_receipt_ms: 0,
+            get_logs_limiter: None,
+            strict_filters: false,
+            pre_ix: None,
+            historical_state: None,
+        }
+    }
+
+    /// `refuse_historical_state`: `Some(window)` refuses state reads of blocks more
+    /// than `window` behind the head. `None` keeps today's behavior.
+    pub fn with_historical_state_window(mut self, window: Option<u64>) -> Self {
+        self.historical_state = window.map(|w| Arc::new(crate::historical::HistoricalState::new(w)));
+        self
+    }
+
+    /// Refuse a state read (`eth_getBalance` / `eth_call` / `eth_getCode` /
+    /// `eth_getTransactionCount` / `eth_getStorageAt`) that names an old block,
+    /// before any emulation or Solana read. No-op when the switch is off.
+    pub(crate) async fn check_historical_state(
+        &self,
+        method: &'static str,
+        block: &str,
+    ) -> crate::error::Result<()> {
+        let client = &self.rome_evm_client;
+        crate::historical::HistoricalState::check_if_on(
+            self.historical_state.as_deref(),
+            method,
+            block,
+            || async {
+                match client.block_number().await {
+                    Ok(n) => Some(n.as_u64()),
+                    Err(e) => {
+                        tracing::warn!("historical state check: head read failed: {e}");
+                        None
+                    }
+                }
+            },
+            |hash| async move {
+                client
+                    .resolve_block_number(ethers::types::BlockId::Hash(hash))
+                    .await
+                    .map(|n| n.map(|n| n.as_u64()))
+                    .map_err(|e| tracing::warn!("historical state check: hash lookup failed: {e}"))
+            },
+        )
+        .await
+    }
+
+    /// `emulate_pre_instructions`: `Some(set)` turns on `opts.preInstructions`
+    /// with the set's profiles. `None` keeps today's behavior.
+    pub fn with_pre_ix(mut self, set: Option<crate::api::PreIxSet>) -> Self {
+        self.pre_ix = set;
+        self
+    }
+
+    /// `get_logs_max_concurrent`: most log queries that may run at once. `None`
+    /// or `Some(0)` keeps today's behavior (no limit).
+    pub fn with_get_logs_max_concurrent(mut self, max: Option<u32>) -> Self {
+        self.get_logs_limiter = crate::filters::limiter_from(max);
+        self
+    }
+
+    /// `strict_filters`: `false` keeps today's filter behavior.
+    pub fn with_strict_filters(mut self, on: bool) -> Self {
+        self.strict_filters = on;
+        self
+    }
+
+    /// `send_waits_for_receipt_ms`: how long a successful send waits for its
+    /// receipt to be readable. `0` keeps today's behavior.
+    pub fn with_send_waits_for_receipt_ms(mut self, ms: u64) -> Self {
+        self.send_waits_for_receipt_ms = ms;
+        self
+    }
+
+    /// `finalized_safe_tags`: resolve `finalized` / `safe` in `eth_getLogs` and
+    /// `eth_newFilter` through the SDK. `false` keeps today's behavior.
+    pub fn with_finalized_safe_tags(mut self, on: bool) -> Self {
+        self.finalized_safe_tags = on;
+        self
+    }
+
+    /// `get_logs_max_block_range_with_address`: span cap for queries that name an
+    /// address. `None` keeps today's behavior.
+    pub fn with_get_logs_max_block_range_with_address(mut self, cap: Option<u64>) -> Self {
+        self.get_logs_max_block_range_with_address = cap;
+        self
+    }
+
+    /// Turn on error redaction (`redact_upstream_errors`). `None` keeps every
+    /// error byte-identical to today.
+    pub fn with_redactor(mut self, redactor: Option<crate::redact::Redactor>) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    /// Refuse a submission BEFORE any Solana transaction is built or sent when
+    /// a failed-on-chain guard blocks it. No-op when both switches are off.
+    pub(crate) fn guard_check(
+        &self,
+        target: &GuardTarget,
+    ) -> crate::error::Result<Option<crate::guards::InFlight>> {
+        self.guards.refuse_if_blocked(target)
+    }
+
+    /// The span cap one eth_getLogs query is held to: the address cap when it is
+    /// set and the query names an address, otherwise the general cap.
+    pub(crate) fn effective_get_logs_cap(
+        general: Option<u64>,
+        with_address: Option<u64>,
+        names_address: bool,
+    ) -> Option<u64> {
+        if names_address {
+            with_address.or(general)
+        } else {
+            general
         }
     }
 
@@ -200,6 +369,49 @@ impl Proxy {
                 .map_err(|e| crate::error::ApiError::custom(format!("read pool: {e}")))?
                 .map_err(Into::into),
             None => f().map_err(Into::into),
+        }
+    }
+
+    /// [`Self::offload`] for work that calls `Handle::block_on` (the bounded
+    /// account reader of the pre-instruction emulation). With a read pool it is
+    /// identical to `offload`: a pool worker is not a runtime thread. Without
+    /// one, `blocking` work runs under `spawn_blocking`, because `block_on` on a
+    /// runtime worker panics; `!blocking` work runs inline, exactly as `offload`.
+    pub(crate) async fn offload_blocking_without_pool<F, R, E>(
+        &self,
+        blocking: bool,
+        f: F,
+    ) -> crate::error::Result<R>
+    where
+        F: FnOnce() -> std::result::Result<R, E> + Send + 'static,
+        R: Send + 'static,
+        E: Into<crate::error::ApiError> + Send + 'static,
+    {
+        if blocking && self.read_pool.is_none() {
+            return run_in_spawn_blocking(f).await;
+        }
+        self.offload(f).await
+    }
+
+    /// [`Self::offload`] for a future: with a read pool, the future is driven to
+    /// completion on one read-pool worker (so at most as many run at once as the
+    /// pool has workers, and a full queue sheds with `read pool at capacity`);
+    /// without one, it is awaited here, as before. Used by
+    /// `rome_composeExternalDepositV1` with pre-instructions, whose SDK call
+    /// runs its own blocking work: that work now starts only from a pool worker.
+    pub(crate) async fn offload_future<Fut, R, E>(&self, fut: Fut) -> crate::error::Result<R>
+    where
+        Fut: std::future::Future<Output = std::result::Result<R, E>> + Send + 'static,
+        R: Send + 'static,
+        E: Into<crate::error::ApiError> + Send + 'static,
+    {
+        match &self.read_pool {
+            Some(pool) => pool
+                .run_future(fut)
+                .await
+                .map_err(|e| crate::error::ApiError::custom(format!("read pool: {e}")))?
+                .map_err(Into::into),
+            None => fut.await.map_err(Into::into),
         }
     }
 
@@ -243,8 +455,13 @@ impl Proxy {
             "Starting the RPC server at {host} (max_connections: {max_conn}, max_batch_size: {max_batch})"
         );
 
+        let redactor = self.redactor.clone();
         let metrics_layer = RpcServiceBuilder::new()
-            .layer_fn(|service| MetricsMiddleware { service });
+            .layer_fn(|service| MetricsMiddleware { service })
+            .layer_fn(move |service| crate::redact::RedactMiddleware {
+                service,
+                redactor: redactor.clone(),
+            });
 
         // `max_connections` is a global connection cap and `max_batch_size`
         // bounds the calls one request can fan out to. Per-IP rate limiting
@@ -294,6 +511,74 @@ fn default_max_connections() -> u32 {
     derive_max_connections(rlim.rlim_cur as u64)
 }
 
+/// How often [`wait_for_receipt`] re-reads the receipt.
+const RECEIPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Wait until `fetch` yields a receipt, or `budget_ms` runs out, so a wallet's
+/// first receipt check right after a send finds it. Returns `true` when a
+/// receipt was seen. It never fails the send: a fetch error or a fetch that
+/// outlives the budget is logged at debug with the hash and the elapsed time,
+/// and the wait ends. `budget_ms == 0` returns at once without calling `fetch`.
+/// With `pg_reads_off_workers` off the read runs inline on the worker and cannot
+/// be cut short, so the wait can overrun the budget by one receipt read.
+pub(crate) async fn wait_for_receipt<T, E, Fut>(
+    budget_ms: u64,
+    tx_hash: &H256,
+    mut fetch: impl FnMut() -> Fut,
+) -> bool
+where
+    E: std::fmt::Debug,
+    Fut: std::future::Future<Output = Result<Option<T>, E>>,
+{
+    if budget_ms == 0 {
+        return false;
+    }
+    let start = tokio::time::Instant::now();
+    let budget = Duration::from_millis(budget_ms);
+    loop {
+        let remaining = budget.saturating_sub(start.elapsed());
+        match tokio::time::timeout(remaining, fetch()).await {
+            Ok(Ok(Some(_))) => return true,
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    "eth_send_raw_transaction: receipt wait for {:?} ended on a read error after {:?}: {:?}",
+                    tx_hash,
+                    start.elapsed(),
+                    e
+                );
+                return false;
+            }
+            Err(_) => break,
+        }
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(RECEIPT_POLL_INTERVAL.min(remaining)).await;
+    }
+    tracing::debug!(
+        "eth_send_raw_transaction: receipt wait for {:?} ran out after {:?}; returning the hash",
+        tx_hash,
+        start.elapsed()
+    );
+    false
+}
+
+/// Run `f` on tokio's blocking pool, where `Handle::block_on` is allowed.
+/// A panic or cancellation becomes an `ApiError`, not a dropped connection.
+async fn run_in_spawn_blocking<F, R, E>(f: F) -> crate::error::Result<R>
+where
+    F: FnOnce() -> std::result::Result<R, E> + Send + 'static,
+    R: Send + 'static,
+    E: Into<crate::error::ApiError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| crate::error::ApiError::custom(format!("blocking task: {e}")))?
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     //! Tests cover the **default-off invariant** at the predicate level:
@@ -308,6 +593,28 @@ mod tests {
     //! (`build_wiremock_backed_bundler`) when needed, but most tests
     //! exercise the `None`-bundler branches and don't require a live client.
     use super::*;
+
+    /// With no read pool, work that calls `Handle::block_on` (the bounded
+    /// account reader of the pre-instruction emulation) must run under
+    /// `spawn_blocking`: inline on a runtime worker it panics with "Cannot start
+    /// a runtime from within a runtime". This is the exact call the SDK reader
+    /// makes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_on_work_without_a_pool_runs_under_spawn_blocking() {
+        let handle = tokio::runtime::Handle::current();
+        let out: crate::error::Result<u32> = run_in_spawn_blocking(move || {
+            Ok::<u32, crate::error::ApiError>(handle.block_on(async { 7 }))
+        })
+        .await;
+        assert_eq!(out.unwrap(), 7);
+
+        // And a panic in the work is an error answer, not a crash.
+        let out: crate::error::Result<u32> = run_in_spawn_blocking(
+            || -> std::result::Result<u32, crate::error::ApiError> { panic!("boom") },
+        )
+        .await;
+        assert!(out.is_err());
+    }
 
     /// Default-off: with no bundler configured, no tx (regardless of its
     /// priority fee) is auto-promoted. This is the load-bearing invariant
@@ -354,6 +661,30 @@ mod tests {
     #[test]
     fn get_logs_range_inverted_is_not_a_violation() {
         assert!(Proxy::validate_get_logs_range(Some(10), 50, 40).is_ok());
+    }
+
+    /// Default-off: with the address cap unset every query is held to the general
+    /// cap, address or not.
+    #[test]
+    fn address_cap_unset_changes_nothing() {
+        for names_address in [false, true] {
+            assert_eq!(Proxy::effective_get_logs_cap(Some(100), None, names_address), Some(100));
+            assert_eq!(Proxy::effective_get_logs_cap(None, None, names_address), None);
+        }
+    }
+
+    /// Set: a query naming an address gets the wider cap; one with no address
+    /// keeps the general cap.
+    #[test]
+    fn address_cap_applies_only_to_address_queries() {
+        let with = Proxy::effective_get_logs_cap(Some(100), Some(1_000), true);
+        assert_eq!(with, Some(1_000));
+        assert!(Proxy::validate_get_logs_range(with, 0, 500).is_ok());
+        assert!(Proxy::validate_get_logs_range(with, 0, 1_000).is_err());
+
+        let without = Proxy::effective_get_logs_cap(Some(100), Some(1_000), false);
+        assert_eq!(without, Some(100));
+        assert!(Proxy::validate_get_logs_range(without, 0, 500).is_err());
     }
 
     /// `bundler.is_some()` but `threshold.is_none()` is the
@@ -506,8 +837,13 @@ mod tests {
         let base = Instant::now();
         let ttl = Duration::from_secs(300);
         let mut map: HashMap<u64, Filter> = HashMap::new();
-        map.insert(1, Filter { state: dummy_state(), last_touched: base }); // will be 400s old
-        map.insert(2, Filter { state: dummy_state(), last_touched: base + Duration::from_secs(390) }); // 10s old
+        let filter = |last_touched| Filter {
+            state: dummy_state(),
+            last_touched,
+            poll: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        map.insert(1, filter(base)); // will be 400s old
+        map.insert(2, filter(base + Duration::from_secs(390))); // 10s old
 
         // Sweep "now" = base + 400s: entry 1 is 400s idle (>= ttl) → gone; entry 2 is 10s → kept.
         evict_expired_filters(&mut map, base + Duration::from_secs(400), ttl);
@@ -543,5 +879,71 @@ mod tests {
             "expired entries must be evicted to admit a new filter"
         );
         assert!(map.len() <= max, "registry must never exceed max after insert");
+    }
+
+    // ── wait_for_receipt (send_waits_for_receipt_ms) ──────────────────────────
+
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    /// Off (0): the fetch is never called.
+    #[tokio::test(start_paused = true)]
+    async fn receipt_wait_off_does_no_read() {
+        let calls = AtomicU32::new(0);
+        let seen = wait_for_receipt(0, &H256::zero(), || {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            async { Ok::<_, String>(Some(1u8)) }
+        })
+        .await;
+        assert!(!seen);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// On: returns as soon as the fetch yields a receipt, polling every 50 ms.
+    #[tokio::test(start_paused = true)]
+    async fn receipt_wait_returns_when_receipt_appears() {
+        let calls = AtomicU32::new(0);
+        let start = tokio::time::Instant::now();
+        let seen = wait_for_receipt(2000, &H256::zero(), || {
+            let n = calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            async move { Ok::<_, String>((n >= 3).then_some(1u8)) }
+        })
+        .await;
+        assert!(seen);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
+
+    /// On, no receipt ever: the wait ends at the budget (hash is returned by the caller).
+    #[tokio::test(start_paused = true)]
+    async fn receipt_wait_gives_up_at_budget() {
+        let start = tokio::time::Instant::now();
+        let seen = wait_for_receipt(200, &H256::zero(), || async { Ok::<Option<u8>, String>(None) }).await;
+        assert!(!seen);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+
+    /// A fetch that never answers cannot hold the send past the budget.
+    #[tokio::test(start_paused = true)]
+    async fn receipt_wait_hung_fetch_stops_at_budget() {
+        let start = tokio::time::Instant::now();
+        let seen = wait_for_receipt(200, &H256::zero(), || async {
+            std::future::pending::<Result<Option<u8>, String>>().await
+        })
+        .await;
+        assert!(!seen);
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+    }
+
+    /// A fetch error ends the wait without failing anything.
+    #[tokio::test(start_paused = true)]
+    async fn receipt_wait_fetch_error_does_not_fail_the_send() {
+        let calls = AtomicU32::new(0);
+        let seen = wait_for_receipt(2000, &H256::zero(), || {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            async { Err::<Option<u8>, _>("storage down".to_string()) }
+        })
+        .await;
+        assert!(!seen);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
     }
 }

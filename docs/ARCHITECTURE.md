@@ -14,6 +14,9 @@ the correctness invariants that make the explorer's numbers true.
   [`SOLANA_ORIGIN_TX_PARITY.md`](SOLANA_ORIGIN_TX_PARITY.md). That path and this one read
   *different databases*; see [§2](#2-two-databases-two-read-paths).
 - **Build, test and the change-impact map** are in [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
+- **Gas price** (where `eth_gasPrice` comes from: the proxy's `price_manager`) is in
+  [`../proxy/docs/GAS_PRICE_POOLS.md`](../proxy/docs/GAS_PRICE_POOLS.md). It is a proxy-side input and has no
+  part in indexing.
 
 > **Source references.** Citations are `path:line` or `file (symbol)`; line numbers drift,
 > so confirm against the current tree. The Hercules indexing *engine* lives in the
@@ -174,6 +177,17 @@ not `receipt_params`** (see [§8 keystone](#8-correctness-invariants)).
 | `ecdsa` | `keccak(rlp)` — standard Ethereum |
 | `solana_unsigned` | **`keccak(sol_sig ‖ instr_idx)`** — `rome-evm-client/.../parsers/unsigned_tx.rs` (`unsigned_tx_hash`) |
 
+With Hercules `solana_v1_sender_bound_id_slot` set, a Solana-wallet external-V1 tx from that slot
+on is stored under `keccak256("RomeSolanaV1TxId" ‖ signing_hash ‖ ed25519 pubkey)`. Via reads
+`tx_hash` as an opaque key, so those rows need no change here; the settings are in
+[`../hercules/README.md`](../hercules/README.md) and [`../proxy/docs/PROXY.md`](../proxy/docs/PROXY.md) §9.7.
+
+With Hercules `one_leg_per_evm_tx` several EVM txs of one Solana tx each keep an
+`evm_tx_sol_tx` row. The mirror allows it (migrations `0021`, `0022` drop the
+unique index on `(chain_id, slot_number, sol_signature)`). A tx with type byte `0x7E`
+(deposit) and empty calldata gets the action tag `rome_deposit`
+(`rome-via-classify` `ROME_DEPOSIT_TYPE_BYTE`).
+
 A DoTxUnsigned RLP has no signature, so its RLP-derived hash is non-canonical and can
 collide; the canonical identity is minted off the Solana signature + instruction index.
 The block-production UPDATE keys `receipt_params` on this canonical hash so the row is
@@ -183,9 +197,28 @@ round-trip would otherwise recompute the non-canonical hash.
 
 ### 3.5 Config
 
-`HERCULES_CONFIG` (YAML): Postgres pool, multiplexed Solana RPC (providers + emergency
-fallback), `program_id`, commitment, `parse_mode: single_state`, `indexing_interval_ms`,
-`mode` (`Indexer`\|`Recovery` backfill). See [`../hercules/README.md`](../hercules/README.md).
+`HERCULES_CONFIG` (YAML): Postgres pool, multiplexed Solana RPC (`providers`, then
+`emergency_providers` tried after them for any slot they hold), `program_id`, commitment,
+`parse_mode` (`single_state`\|`single_state_slot_aligned`), `indexing_interval_ms`, `mode` (`Indexer`\|`Recovery` backfill).
+
+Settings that change what is written, all off by default
+(each is described in [`../hercules/README.md`](../hercules/README.md)):
+
+| Setting | Section | What it does |
+|---|---|---|
+| `per_instruction_tx_result` | `block_parser` | each EVM tx gets the logs, exit reason and gas of its own instruction |
+| `index_cpi_rome_calls` | `block_loader` and `block_parser` (must be equal) | also index Rome calls made by CPI; needs `per_instruction_tx_result` |
+| `rome_program_logs_only` | `block_parser` | a `Program data:` line counts only when Rome itself wrote it |
+| `reject_truncated_logs` | `block_parser` | an instruction whose log the runtime cut gets no receipt |
+| `refetch_truncated_logs` | `block_loader` | fetch a cut log again from the primary providers |
+| `settle_deposit_synthesis` | `block_parser` | synthetic `0x7E` deposit txs from `settle_inbound_bridge_v2`, forward-only |
+| `one_leg_per_evm_tx` | `storage` | one `evm_tx_sol_tx` row per EVM tx |
+| `clean_from_slot_removes_logs_and_legs` | `storage` | slot cleanup also removes `evm_log` and `evm_tx_sol_tx` rows |
+| `finalize_interval_ms` | `block_loader` | run the finalized update at least this often |
+| `finalize_after_recheck`, `index_head_slot` | `block_loader` (`index_head_slot` also in `rollup_indexer`) | recheck before marking Finalized; load and parse through the head slot |
+| `reorg_cursor_never_forward` | `rollup_indexer` | a reorg event never moves the parser cursor forward |
+| `solana_v1_sender_bound_id_slot` | `block_parser` | sender-bound id for Solana-wallet txs from a slot on |
+
 
 ---
 
@@ -254,7 +287,9 @@ wrong or empty program id would misclassify every tx.
 (`supervisor.rs`): on `Err`, restart with bounded exponential backoff
 (1s→2s→…→cap `MAX_BACKOFF = 60s`); a successful `HEALTHY_RUN_THRESHOLD = 60s` run resets
 the schedule; restarts increment `worker_restart_total`. A panicking worker no longer
-takes the daemon down. Each worker tracks progress in a `rome_via.enrich_cursors`
+takes the daemon down. The background index builders (`creations_index`,
+`addresses_keyset_index`, `background_index`) run on their own connection instead of the
+supervisor and never delay boot or health. Each worker tracks progress in a `rome_via.enrich_cursors`
 `(chain_id, worker)` row (`SELECT last_processed` → process a slot-ordered batch → advance
 to `max_slot` → UPSERT).
 
@@ -290,14 +325,15 @@ it writes.
 
 | Worker | Derives | Source → Target | Notes |
 |---|---|---|---|
-| `method_decoder` | 4-byte selector → signature | `evm_tx.method_id` → `method_signatures` | Seeds canonical Rome + EVM selectors at startup (UPSERT, oldest-wins); 4byte fallback. |
+| `method_decoder` | 4-byte selector → signature | `evm_tx.method_id` → `method_signatures` | Seeds canonical Rome + EVM selectors at startup (UPSERT, oldest-wins); 4byte fallback, then openchain (`method_openchain_fallback`); verified-ABI gap-fill (`method_abi_lookup`). |
+| `contract_verification` | verified contracts | chain's Sourcify `GET /v2/contracts/{chainId}` → `contract_verification` | `[features] contract_verification`; match, name, compiler version, function list. |
 | `holders` | balances + transfers | **`evm_tx_result.tx_result.logs`** → `token_transfers`, `token_holders`, `token_holder_counts` | **Keystone:** logs are in `tx_result`, NOT `receipt_params`. Debit/credit; delete on 0; pre-aggregate WHERE balance>0. |
 | `gate_events` | transfer-restriction changes | `evm_tx_result` logs (`SpecificRestrictionModuleSet`, `TransfersRestrictionToggled`) → `token_gate_events` | Invalidates `token_metadata.gated` so `metadata` re-derives it. Backs `GET /tokens/:address/gate-events`. |
-| `contract_creation` | creator + creation tx | direct-deploy txs (`to` NULL, init code) + receipts → `contract_labels` | Direct deploys only; factory-deployed contracts come from `factory_tokens`. |
+| `contract_creation` | creator + creation tx | direct-deploy txs (`to` NULL, init code) + receipts → `contract_labels` | Direct deploys only; factory-deployed contracts come from `factory_tokens`. The candidate query uses `ix_evm_tx_to`, or `ix_rv_evm_tx_creations` with `creations_index_repair`. |
 | `factory_tokens` | token provenance | `evm_tx_result.tx_result.logs` (`TokenCreated`) → `token_metadata{mint,factory,creator}` | Inserts with `name=NULL` for `metadata` to fill. |
 | `metadata` | name/symbol/decimals/**kind**/**gated** | proxy `eth_call` + Solana mint-owner → `token_metadata` | `kind ∈ {ERC-20, SPL, Token-2022}` via `mint_id()`; `kind` NULLABLE (unclassified sentinel, `0213`). Gated-token detection reads the transfer-restriction module. |
 | `contract_labels` | protocol display label | **configured map FIRST**, then `eth_getCode`+`name()` → `contract_labels` | See §5.4. |
-| `verified_labels` | verified contract names | Sourcify-compatible verifier (`verifier_url`) → `contract_labels` | Disabled unless `verifier_url` is set. |
+| `verified_labels` | verified contract names | Sourcify-compatible verifier (`verifier_url`) → `contract_labels` | Disabled unless `verifier_url` is set. Rows carry `provenance = 'verified'`; `token_symbol_over_generic` keeps a token's own symbol. |
 | `address_stats` | tx_count, first/last_seen, **is_contract** | `evm_tx` (+fee recipient from `gas_report`) → `address_stats` | See §5.5. |
 | `search_indexer` | fuzzy search rows | txs/blocks/`token_metadata`/`address_stats` → `search_index` | pg_trgm GIN. |
 | `cross_chain` | **Rhea/Remus/Romulus** | `evm_tx.origination` + Solana tx logs → `cross_chain_correlations` | See §5.6. |
@@ -306,8 +342,26 @@ it writes.
 | `hook_executions` | per-hook pass/reject/CU | Meta-Hook Router logs → `hook_executions` | |
 | `meta_hook_indexer` | native router txs | `getSignaturesForAddress(router)` → `meta_hook_invocations` + `hook_executions` | |
 | `hook_metadata` | hook contract names | proxy `name()` / bytecode → `hooks_registry.name` | |
-| `throughput_record` | all-time throughput records | `eth_block` / `evm_tx` → `throughput_peak_windows`, `throughput_busiest_blocks`, `throughput_histogram` | Incremental from its cursor: resumes on restart and reads at most 50,000 blocks per poll. A full paged rebuild runs only on first start (no cursor, or a cursor with an empty record); it pages 50,000 blocks at a time (memory is one page plus the fixed-size record) and writes the record and cursor once at the end. There is no periodic recompute. To force a rebuild after a backfill or a rule change, delete the cursor row — `DELETE FROM rome_via.enrich_cursors WHERE chain_id = <chain> AND worker = 'throughput_record';` — and the next poll rebuilds. The row stays absent while the rebuild runs (it is written once at the end, which takes hours on a large chain); if it is back within one poll interval, an in-flight incremental poll re-wrote the old cursor, so delete it again. Every page ends on a complete block number: a full page drops the rows of its last block number and the next page re-reads it whole. Oracle selectors excluded from application counts. |
+| `proxy_names` | EIP-1967 proxy names | implementation / beacon slot → `contract_labels` (`provenance = 'proxy'`) | No-op unless `proxy_name_resolution`. |
+| `arena_apps` | Arena app names | public Arena gallery → `contract_labels.app_name` | No-op unless `arena_app_names`. |
+| `throughput_record` | all-time throughput records | `eth_block` / `evm_tx` → `throughput_peak_windows`, `throughput_busiest_blocks`, `throughput_histogram`, `activity_minute` (with `activity_rollup`) | Incremental from its cursor: resumes on restart and reads at most 50,000 blocks per poll. A full paged rebuild runs only on first start (no cursor, or a cursor with an empty record); it pages 50,000 blocks at a time (memory is one page plus the fixed-size record) and writes the record and cursor once at the end. There is no periodic recompute. To force a rebuild after a backfill or a rule change, delete the cursor row — `DELETE FROM rome_via.enrich_cursors WHERE chain_id = <chain> AND worker = 'throughput_record';` — and the next poll rebuilds. The row stays absent while the rebuild runs (it is written once at the end, which takes hours on a large chain); if it is back within one poll interval, an in-flight incremental poll re-wrote the old cursor, so delete it again. Every page ends on a complete block number: a full page drops the rows of its last block number and the next page re-reads it whole. Oracle selectors excluded from application counts. `throughput_sync_cap` stops it reading ahead of via-sync. |
 | `cross_vm_seams` | EVM↔Solana crossings feed | correlations + CPI targets → `cross_vm_seams` | One row only per tx on a seam (`evm_to_sol`, `sol_to_evm`, `bridge`); `is_oracle` flag; a trailing recheck window. Backs `GET /cross-vm`. |
+
+The tasks below exist only when their switch is on (default off; the switch list is in
+`rome-via-enrich/src/config.rs` and [`VIA_SETTINGS.md`](VIA_SETTINGS.md)):
+
+| Task | Switch | Derives |
+|---|---|---|
+| `solgate_bridge` | `solgate_stats` (+ `[solgate]` table); `solgate_solana` (+ `[solgate]` `factories`, `asset_books`) | Solgate bridge stats for `GET /apps/bridge`; with `solgate_solana` also the Solana wallet of each transfer, `solgate_mints` (SPL Adapter Factory and Asset Book events), the book reads in the held poll and a one-time replay (marker `enrich_cursors` `solgate_solana`, redone when the `factories` or `asset_books` lists change: fingerprint row `solgate_solana_lists`); also the balance (0251): transfers keyed `(chain_id, direction, ref, slot_number)`, `BackwardLET` moves the range's earlier sends to `solgate_rolled_back`, ETH-carrying messages stored as ETH transfers (`message`), and the held poll reads every form at the tail cursor's block into `solgate_held.as_of_slot` / `as_of_block` |
+| `sanity` | `sanity_checks` | data-correctness checks → `sanity_checks` |
+| `contract_verification` | `contract_verification` (+ `verifier_url`) | verified contracts; with `event_abi_sync` also ABI events and functions |
+| `event_decoder` | `event_decoder` | topic0 signatures → `event_signatures` (4byte, then openchain) |
+| `address_txs`, `address_txs_history` | `address_txs_index` | `rome_via.address_txs` and `address_txs_cover` (forward fill, then newest N per address, busiest address first) |
+| `creations_index`, `addresses_keyset_index`, `background_index` | `creations_index_repair`, `addresses_keyset_index`, `transfers_list_index` / `cross_chain_list_index` | background `CREATE INDEX CONCURRENTLY` of `ix_rv_evm_tx_creations`, `ix_rv_address_stats_keyset`, `ix_rv_token_transfers_list`, `ix_rv_cross_chain_list` |
+| search block cleanup | `search_no_block_rows` | deletes `Block #N` rows of `search_index` in batches |
+
+The `search_indexer` row above also changes with `search_indexer_quiet` (only changed rows
+written; passes rest after a wrap that changed nothing).
 
 ### 5.4 contract_labels — registry-first, then on-chain (`contract_labels.rs`)
 
@@ -451,6 +505,28 @@ The response also carries a server-side `kind` (`burn`, `precompile_rome`,
 explorer frontend mirrors this precedence; change both together. `GET
 /addresses/:address/tokens` lists the address's token positions.
 
+### `/api/v1/contracts` — contracts with verified status (`contracts.rs`)
+
+Behind `[features] contracts_list` (404 when off). `verified=yes` starts from `contract_verification` (verified
+contracts with no txs included); `no` is the `kind=contract` set minus it; `all` is both. Tx-count order, keyset cursor.
+
+### Further routes
+
+All of these are in `rome-via-api/src/api/mod.rs`; OpenAPI at `/api/v1/docs` stays authoritative. A route behind a switch answers 404 while it is off, except where the table says otherwise.
+
+| Route | Switch | Notes |
+|---|---|---|
+| `GET /blocks/evm` | `evm_blocks_list` | blocks that carry EVM txs, with the empty-slot gaps between |
+| `GET /stats/activity` | `activity_stats` (+ enrich `activity_rollup`; `activity_stale_guard`) | 24 h counts, tx/s, peak, sparkline from `activity_minute` |
+| `GET /stats/sanity` | none (always served) | latest result of each sanity check; `{"checks": []}` while enrich `sanity_checks` is off |
+| `GET /apps`, `/apps/pools`, `/apps/bridge` | `/apps` none (the configured tabs); `app_pools`; `solgate_stats` (+ `solgate_solana`) | app list; pool snapshot (`[apps.pools]`); Solgate stats, with the Solana fields (`solana`, `chains[].solana`, `mints[]` with `start` and `wentTo`, `assets[].origin`, `assets[].start`, `assets[].balance` {expected, held, diff, state, asOfBlock, rolledBack?}, `recent[].solanaWallet`) only once enrich's replay marker exists and its `solgate_bridge` cursor has reached it |
+| `GET /apps/bridge/transfers`, `/apps/bridge/addresses` | `solgate_stats` + `solgate_solana` (404 while either is off or `[solgate]` is not configured; 503 until enrich's replay has caught up) | the lists behind every count of the Bridge page: transfers filtered by `dir`, `network`, `wallet`, `asset`, `address`, newest first, signed keyset `cursor`, `limit` 1-100 (default 25), the first page also a `summary` (routes and assets under the same filter); distinct addresses with their out and in counts, newest activity first. The first page is cached 30 s under a key that holds every parameter, `limit` included; no new index |
+| `GET /contracts` | `contracts_list` | verified status |
+| `GET /txs/:hash/logs` | `tx_decoded_logs` | decoded events, at most 100 per response |
+| `GET /txs/:hash/input` | `tx_decoded_input` | decoded call input; not decoded over 16 KiB |
+| `GET /txs/:hash/balance-changes` | `tx_balance_changes` | gas, value, ERC-20, SPL |
+| `GET /txs/:hash` | `tx_nonce_position` adds `nonce`, `txIndex` | also `cpiDetail` (`cpi_detail_enabled`), `toAppName` (`arena_app_names`) |
+
 ### `/api/v1/txs/:hash` — settlement + status (`txs.rs`)
 
 Returns the decoded tx: `status` from `tx_result.exit_reason.code` (0 = success),
@@ -476,6 +552,17 @@ results, wrapped in a `statement_timeout` (timeout → `partial=true`).
   written by rome-audit.
 - `/stream/*` — server-sent events backed by Postgres `LISTEN`, with a per-IP connection
   limit.
+
+Two switches change the name search (both off by default):
+
+- `search_contains`: names that contain the input (`ILIKE`, served by `ix_search_index_trgm`),
+  closest first; under three characters only token names; an all-digit input lists that
+  block first.
+- `search_exact_ids`: a full 0x tx hash (66 characters) or address (42) is a primary-key
+  lookup; a miss is an empty answer.
+
+Enrich side: `search_indexer_quiet` and `search_no_block_rows` (no `Block #N` rows)
+reduce the indexer's writes.
 
 ---
 

@@ -73,6 +73,9 @@ pub struct ClassifyInput<'a> {
     /// from `evm_tx.input_len`. `None` when decode failed / unindexed — creation
     /// detection must treat unknown as "not proven" (never tag on absence).
     pub input_len: Option<i32>,
+    /// `[features] atlas_book_oracle`: the exact signature `update(bytes4[])` is an oracle
+    /// refresh. Off: it is not. Every caller passes its switch.
+    pub atlas_oracle: bool,
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +216,10 @@ pub fn classify(input: &ClassifyInput<'_>) -> Vec<String> {
         "decreaseLiquidity" => b.push("remove_liquidity"),
         _ => {}
     }
+    // AtlasBook keeper: only the exact signature, never another `update(...)`.
+    if input.atlas_oracle && method == crate::ATLAS_UPDATE_SIGNATURE {
+        b.push("oracle_refresh");
+    }
     // Lending `withdraw` carries an asset address (Comet: 2 args; Aave: 3) —
     // matched by full signature so WETH `withdraw(uint256)` stays `unwrap`.
     if method == "withdraw(address,uint256)" || method == "withdraw(address,uint256,address)" {
@@ -328,6 +335,7 @@ mod tests {
             solana_leg_count: legs,
             logs,
             input_len,
+            atlas_oracle: false,
         }
     }
 
@@ -656,5 +664,115 @@ mod tests {
         // The default-hide filter keys off this tag + the 0xf8ac93e8 selector.
         let tags = classify(&input("Rhea", "refresh()", Some("0xc63af5d67d2a655a087bf635f3980dce041963de"), "0", None, 0, None));
         assert_eq!(tags, vec!["oracle_refresh"]);
+    }
+
+    // Selector naming turns raw selectors into names, so a name must not change `seams()` except
+    // through `bridgeOutToSolana`; otherwise the cross-chain feed and API tags split.
+    const PROTOCOL_NAMED: &[&str] = &[
+        "refresh()",
+        "refreshAll(bytes32[])",
+        "supply(address,uint256)",
+        "supplyTo(address,address,uint256)",
+        "supplyFrom(address,address,address,uint256)",
+        "withdrawTo(address,address,uint256)",
+        "withdrawFrom(address,address,address,uint256)",
+        "withdraw(address,uint256)",
+        "withdraw(address,uint256,address)",
+        "borrow(address,uint256)",
+        "repay(address,uint256)",
+        "repayWithATokens(address,uint256)",
+        "liquidationCall(address,address,address,uint256,bool)",
+        "absorb(address,address[])",
+        "buyCollateral(address,uint256,uint256,address)",
+        "claimTokens()",
+        "drip(address)",
+        "faucet()",
+        "aggregate((address,bytes)[])",
+        "aggregate3((address,bool,bytes)[])",
+        "aggregate3Value((address,bool,uint256,bytes)[])",
+        "tryAggregate(bool,(address,bytes)[])",
+        "tryBlockAndAggregate(bool,(address,bytes)[])",
+        "activate()",
+        "collect((uint256,address,uint128,uint128))",
+        "increaseLiquidity((uint256,uint256,uint256,uint256,uint256,uint256))",
+        "decreaseLiquidity((uint256,uint128,uint256,uint256,uint256))",
+    ];
+    const RAW_SELECTOR: &str = "0xdeadbeef";
+    const BRIDGE_OUT: &str = "bridgeOutToSolana(bytes32,uint256)";
+
+    fn seams_of(tx_type: &str, method: &str, legs: usize) -> Vec<crate::seams::Seam> {
+        let to = Some("0x1111111111111111111111111111111111111111");
+        let tags = classify(&input(tx_type, method, to, "0", None, legs, None));
+        crate::seams::seams(&crate::seams::SeamInput {
+            action_tags: &tags,
+            to,
+            tx_type,
+            origination: "ecdsa",
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn naming_a_protocol_method_does_not_change_seams() {
+        for (tx_type, legs) in [("Rhea", 0), ("Remus", 0), ("Romulus", 2)] {
+            for named in PROTOCOL_NAMED {
+                assert_eq!(
+                    seams_of(tx_type, RAW_SELECTOR, legs),
+                    seams_of(tx_type, named, legs),
+                    "{tx_type} {named}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_names_do_change_the_tags() {
+        // Guards the parity test above: every listed name is a name the classifier uses.
+        let to = Some("0x1111111111111111111111111111111111111111");
+        let raw = classify(&input("Rhea", RAW_SELECTOR, to, "0", None, 0, None));
+        for named in PROTOCOL_NAMED {
+            let got = classify(&input("Rhea", named, to, "0", None, 0, None));
+            assert_ne!(got, raw, "{named} adds no tag");
+        }
+    }
+
+    #[test]
+    fn bridge_out_to_solana_is_the_one_name_that_changes_seams() {
+        use crate::seams::Seam;
+        for (tx_type, legs) in [("Rhea", 0), ("Remus", 0), ("Romulus", 2)] {
+            let raw = seams_of(tx_type, RAW_SELECTOR, legs);
+            let named = seams_of(tx_type, BRIDGE_OUT, legs);
+            assert!(!raw.contains(&Seam::Bridge), "{tx_type}");
+            assert!(named.contains(&Seam::Bridge), "{tx_type}");
+        }
+    }
+
+    // ── `atlas_book_oracle`: the AtlasBook `update(bytes4[])` keeper call ─────
+
+    fn tags_for(method: &str, atlas: bool) -> Vec<String> {
+        let mut i = input("Rhea", method, Some("0xaf802e6a32a2341f9d8a893a32f390887a3a3e71"), "0", None, 0, None);
+        i.atlas_oracle = atlas;
+        classify(&i)
+    }
+
+    #[test]
+    fn atlas_update_is_oracle_refresh_only_with_the_switch_on() {
+        assert_eq!(tags_for("update(bytes4[])", true), vec!["oracle_refresh"]);
+        assert_eq!(tags_for("update(bytes4[])", false), vec!["contract_call"], "off: as before");
+    }
+
+    #[test]
+    fn only_the_exact_atlas_signature_is_tagged() {
+        for m in ["update(uint256)", "update()", "update(bytes4)", "update(bytes4[],uint256)", "0xb316a698"] {
+            assert!(!tags_for(m, true).contains(&"oracle_refresh".to_string()), "{m} must not be tagged");
+        }
+    }
+
+    #[test]
+    fn the_switch_does_not_change_the_other_oracle_tags() {
+        for m in ["refresh()", "refreshAll(bytes32[])"] {
+            assert_eq!(tags_for(m, true), tags_for(m, false), "{m}");
+            assert_eq!(tags_for(m, true), vec!["oracle_refresh"]);
+        }
     }
 }

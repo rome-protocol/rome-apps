@@ -48,6 +48,10 @@ pub enum AppError {
     #[error("foreign rollup RPC unreachable: {0}")]
     ForeignProxyUnreachable(String),
 
+    /// The data behind an endpoint is not ready yet (→ 503).
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -89,6 +93,12 @@ impl IntoResponse for AppError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "https://romeprotocol.xyz/errors/foreign-proxy-unreachable",
                 "Foreign rollup RPC unreachable",
+                Some(msg.clone()),
+            ),
+            AppError::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://romeprotocol.xyz/errors/unavailable",
+                "Service Unavailable",
                 Some(msg.clone()),
             ),
             AppError::Internal(msg) => (
