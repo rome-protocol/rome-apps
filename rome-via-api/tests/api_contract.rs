@@ -71,7 +71,7 @@ fn openapi_has_required_schemas() {
         "Block", "Tx", "TxStatus", "TxType", "StatsOverview", "ProblemJson",
         // Phase 3
         "TokenSummary", "TokenDetail", "TokenHolder", "TokenTransfer",
-        "AddressDetail", "SearchHit", "SearchResults",
+        "AddressDetail", "AddressProxy", "SearchHit", "SearchResults",
     ] {
         assert!(
             schemas.contains_key(schema),

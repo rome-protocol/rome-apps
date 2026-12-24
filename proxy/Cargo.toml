@@ -76,3 +76,5 @@ compile-time = { version = "0.2.0" }
 # the same major version rome-jito-bundler uses upstream for consistency.
 [dev-dependencies]
 wiremock = "0.6"
+# `#[tokio::test(start_paused = true)]` for the guarded_send timing test.
+tokio = { workspace = true, features = ["test-util"] }

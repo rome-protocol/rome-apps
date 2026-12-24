@@ -111,14 +111,14 @@ pub(crate) fn db_miss_kind(err: &sqlx::Error) -> MissKind {
 
 /// F6: per-poll cursor-hold state for the shared miss valve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HoldState {
+pub struct HoldState {
     pub cursor: i64,
     pub streak: u32,
 }
 
 impl HoldState {
     /// Fresh state — no active hold.
-    pub(crate) fn clear() -> Self {
+    pub fn clear() -> Self {
         HoldState {
             cursor: i64::MIN,
             streak: 0,
@@ -182,6 +182,22 @@ pub(crate) fn valve_persist_cursor(
             }
         }
     }
+}
+
+/// `getFirstAvailableBlock` of the RPC node: slots below it are pruned.
+pub(crate) async fn fetch_first_available_block(http: &reqwest::Client, rpc_url: &str) -> anyhow::Result<i64> {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "getFirstAvailableBlock"});
+    let resp: serde_json::Value = http
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    resp.get("result")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("getFirstAvailableBlock returned no slot"))
 }
 
 #[cfg(test)]

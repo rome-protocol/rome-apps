@@ -249,7 +249,7 @@ pub fn registry_label(map: &HashMap<String, String>, addr: &str) -> Option<Strin
 /// This is a loose index scan over the existing `ix_evm_tx_to (chain_id, to_addr)`:
 /// one probe per distinct recipient, O(distinct) rather than O(rows), and flat as
 /// the chain grows. No migration required.
-pub(crate) fn unlabelled_recipients_sql() -> &'static str {
+pub fn unlabelled_recipients_sql() -> &'static str {
     r#"
     WITH RECURSIVE walk AS (
         (SELECT to_addr
@@ -277,6 +277,244 @@ pub(crate) fn unlabelled_recipients_sql() -> &'static str {
     "#
 }
 
+/// `[features] contract_labels_keyset`: [`unlabelled_recipients_sql`] resuming after the
+/// recipient `$3` instead of at the lowest one.
+///
+/// The original starts at the lowest recipient on every poll and probes `contract_labels` for
+/// each recipient in order until `LIMIT` unlabelled ones are found. The labelled recipients
+/// that sort before the first unlabelled one are all probed again on every poll, and as the
+/// worker labels addresses in that same order the prefix only grows, so each poll costs more
+/// than the one before (the slow `WITH RECURSIVE walk` statements while Via is far behind).
+/// Resuming after the last recipient of the previous poll makes a poll cost the recipients
+/// between the cursor and the next `LIMIT` unlabelled ones. Same index, no migration.
+pub fn unlabelled_recipients_after_sql() -> &'static str {
+    r#"
+    WITH RECURSIVE walk AS (
+        (SELECT to_addr
+           FROM rome_via.evm_tx
+          WHERE chain_id = $1 AND to_addr IS NOT NULL AND to_addr > $3
+          ORDER BY to_addr
+          LIMIT 1)
+        UNION ALL
+        SELECT (SELECT to_addr
+                  FROM rome_via.evm_tx
+                 WHERE chain_id = $1
+                   AND to_addr > walk.to_addr
+                 ORDER BY to_addr
+                 LIMIT 1)
+          FROM walk
+         WHERE walk.to_addr IS NOT NULL
+    )
+    SELECT to_addr FROM walk
+     WHERE to_addr IS NOT NULL
+       AND NOT EXISTS (
+             SELECT 1 FROM rome_via.contract_labels c
+              WHERE c.chain_id = $1 AND c.address = walk.to_addr
+           )
+     LIMIT $2
+    "#
+}
+
+/// `[features] contract_labels_keyset`: where the next poll resumes. A full poll
+/// (`batch_size` unlabelled recipients) stopped right after its last one, so the next poll
+/// starts after it. A short poll walked off the end of the recipient list: the next one starts
+/// again from the lowest address (`""`, below every `0x…`), which also re-offers an address that
+/// was left unlabelled because its resolution failed. Pure.
+pub fn next_recipient_cursor(polled: &[String], batch_size: i64) -> String {
+    if batch_size > 0 && polled.len() as i64 >= batch_size {
+        polled.last().cloned().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// `[features] contract_labels_keyset`: the txs in the slots `($2, $3]` with their recipient and
+/// whether it already has a `contract_labels` row, oldest slot first. Driven by the slot cursor
+/// (the recipients of NEW txs), not by the distinct-recipient walk: a new recipient can sort
+/// anywhere, but it only ever appears with a new tx. `$1` chain, `$2` cursor (exclusive), `$3`
+/// synced slot (inclusive), `$4` limit.
+pub const TAIL_RECIPIENTS_SQL: &str = r#"
+    SELECT t.slot_number, tx.to_addr,
+           EXISTS (SELECT 1 FROM rome_via.contract_labels c
+                    WHERE c.chain_id = $1 AND c.address = tx.to_addr) AS labelled
+      FROM rome_via.eth_block_txs t
+      JOIN rome_via.evm_tx tx ON tx.chain_id = t.chain_id AND tx.tx_hash = t.tx_hash
+     WHERE t.chain_id = $1 AND t.slot_number > $2 AND t.slot_number <= $3
+     ORDER BY t.slot_number
+     LIMIT $4
+    "#;
+
+/// Worker names in `enrich_cursors` for the keyset mode: the recipient-tail slot cursor and the
+/// time of the last finished full walk.
+pub const TAIL_WORKER: &str = "contract_labels";
+pub const WALK_WORKER: &str = "contract_labels_walk";
+
+/// `[features] contract_labels_keyset`: whether the full recipient walk runs now. It runs while
+/// a pass is in progress, and when the last finished pass is older than `interval` (or there
+/// was none). Pure.
+pub fn walk_due(in_progress: bool, since_last_pass: Option<Duration>, interval: Duration) -> bool {
+    in_progress || since_last_pass.is_none_or(|age| age >= interval)
+}
+
+/// `[features] contract_labels_keyset`: the tail cursor after a poll. `slots` are the fetched txs'
+/// slots (ascending), `synced` the slot the tail may read up to. A short batch reached the synced
+/// slot; a full batch stops before its top slot ([`super::batch_cursor::plan_batch`]) so a slot
+/// cut by `LIMIT` is read whole next time. Pure.
+pub fn tail_cursor_after(slots: &[i64], batch_size: usize, synced: i64) -> i64 {
+    if slots.len() < batch_size {
+        synced
+    } else {
+        super::batch_cursor::plan_batch(slots, batch_size).new_cursor.min(synced)
+    }
+}
+
+/// `[features] contract_labels_keyset`: the distinct, unlabelled, non-null recipients among the
+/// first `process_count` fetched txs, in order of first appearance. Pure.
+pub fn tail_new_recipients(rows: &[(i64, Option<String>, bool)], process_count: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    rows.iter()
+        .take(process_count)
+        .filter(|(_, _, labelled)| !labelled)
+        .filter_map(|(_, to, _)| to.clone())
+        .filter(|to| seen.insert(to.clone()))
+        .collect()
+}
+
+/// A stored `enrich_cursors` row of this worker: `(last_processed, seconds since last_processed_at)`.
+async fn load_cursor_row(
+    pool: &PgPool,
+    chain_id: i64,
+    worker: &str,
+) -> Result<Option<(i64, f64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT last_processed, EXTRACT(EPOCH FROM (NOW() - last_processed_at))::float8
+           FROM rome_via.enrich_cursors WHERE chain_id = $1 AND worker = $2",
+    )
+    .bind(chain_id)
+    .bind(worker)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn store_cursor_row(pool: &PgPool, chain_id: i64, worker: &str, value: i64) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO rome_via.enrich_cursors (chain_id, worker, last_processed, last_processed_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (chain_id, worker)
+         DO UPDATE SET last_processed = EXCLUDED.last_processed, last_processed_at = NOW()",
+    )
+    .bind(chain_id)
+    .bind(worker)
+    .bind(value)
+    .execute(pool)
+    .await
+    {
+        warn!(worker = "contract_labels", cursor_worker = worker, error = %e,
+              "failed to persist cursor; the next poll starts from the old one");
+    }
+}
+
+/// `[features] contract_labels_keyset`: one poll of the recipient tail. Reads the txs above the
+/// persisted slot cursor (up to the synced slot), returns their distinct unlabelled recipients
+/// and the cursor to store once they are resolved (`None`: it did not move). The cursor starts
+/// at the synced slot when none is stored (older recipients are the walk's job). A recipient whose
+/// resolution fails is re-offered by the next full walk.
+pub async fn tail_new_recipients_poll(
+    pool: &PgPool,
+    chain_id: i64,
+    batch_size: i64,
+) -> (Vec<String>, Option<i64>) {
+    let synced = match super::sync_watermark::load_tail_synced_to(pool, chain_id).await {
+        Ok(Some(synced)) => synced,
+        Ok(None) => return (Vec::new(), None),
+        Err(e) => {
+            warn!(worker = "contract_labels", error = %e, "reading the sync cursor failed");
+            return (Vec::new(), None);
+        }
+    };
+    let stored = match load_cursor_row(pool, chain_id, TAIL_WORKER).await {
+        Ok(row) => row.map(|r| r.0),
+        Err(e) => {
+            warn!(worker = "contract_labels", error = %e, "reading the tail cursor failed");
+            return (Vec::new(), None);
+        }
+    };
+    let Some(stored) = stored else {
+        store_cursor_row(pool, chain_id, TAIL_WORKER, synced).await;
+        return (Vec::new(), None);
+    };
+    // A cursor above the synced slot (sync was reset) is not trusted past it.
+    let start = stored.min(synced);
+    let rows: Vec<(i64, Option<String>, bool)> = match sqlx::query_as(TAIL_RECIPIENTS_SQL)
+        .bind(chain_id)
+        .bind(start)
+        .bind(synced)
+        .bind(batch_size)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(worker = "contract_labels", error = %e, "recipient tail query failed");
+            return (Vec::new(), None);
+        }
+    };
+    let slots: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let process_count = if rows.is_empty() {
+        0
+    } else {
+        super::batch_cursor::plan_batch(&slots, batch_size as usize).process_count
+    };
+    let next = tail_cursor_after(&slots, batch_size as usize, synced);
+    let moved = (next != stored).then_some(next);
+    (tail_new_recipients(&rows, process_count), moved)
+}
+
+/// The addresses of rows without `has_code` (written by contract_creation and arena_apps, or
+/// older than the column), up to `limit`. They are labelled rows, so only this offers them.
+pub async fn has_code_backfill(pool: &PgPool, chain_id: i64, limit: i64) -> Vec<(String,)> {
+    sqlx::query_as(
+        "SELECT address FROM rome_via.contract_labels
+          WHERE chain_id = $1 AND has_code IS NULL
+          LIMIT $2",
+    )
+    .bind(chain_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// `[features] contract_labels_backfill_idle`: when the `has_code IS NULL` backfill ran and found
+/// nothing, it is skipped for `idle`; a run that found rows is followed by the next poll's run.
+/// With `idle` `None` (switch off) it is always due. Pure over the instants it is given.
+#[derive(Debug)]
+pub struct BackfillGate {
+    idle: Option<Duration>,
+    empty_since: Option<std::time::Instant>,
+}
+
+impl BackfillGate {
+    pub fn new(idle: Option<Duration>) -> Self {
+        BackfillGate { idle, empty_since: None }
+    }
+
+    pub fn due(&self, now: std::time::Instant) -> bool {
+        match (self.idle, self.empty_since) {
+            (Some(idle), Some(since)) => now.saturating_duration_since(since) >= idle,
+            _ => true,
+        }
+    }
+
+    /// Records a run that returned `found` rows.
+    pub fn record(&mut self, found: usize, now: std::time::Instant) {
+        if self.idle.is_some() {
+            self.empty_since = (found == 0).then_some(now);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     pool: PgPool,
     chain_id: i64,
@@ -284,7 +522,11 @@ pub async fn run(
     contract_labels: Vec<ContractLabel>,
     poll_interval: Duration,
     batch_size: i64,
+    keyset: bool,
+    walk_secs: u64,
+    backfill_idle: Option<Duration>,
 ) -> anyhow::Result<()> {
+    let mut backfill_gate = BackfillGate::new(backfill_idle);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent("rome-via-enrich/0.1")
@@ -310,36 +552,96 @@ pub async fn run(
     // runs once per boot.
     reassert_registry_labels(&pool, chain_id, &registry).await;
 
+    // `[features] contract_labels_keyset`: the recipient the last poll stopped after ("" = start
+    // at the lowest). Kept in memory: a restart walks from the lowest address once, when the
+    // last finished pass is due (see below).
+    let mut recipient_cursor = String::new();
+
+    // `[features] contract_labels_keyset`: how long ago the last full walk finished (stored in
+    // `enrich_cursors`, so a restart does not walk again), as an instant. `None`: never walked.
+    let walk_interval = Duration::from_secs(walk_secs);
+    let mut last_walk: Option<std::time::Instant> = if keyset {
+        match load_cursor_row(&pool, chain_id, WALK_WORKER).await {
+            Ok(Some((_, age))) if age.is_finite() && age >= 0.0 => {
+                std::time::Instant::now().checked_sub(Duration::from_secs_f64(age))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     loop {
         // Distinct recipients not yet labeled. NULL to_addr (contract creation)
         // is excluded. Absent-from-contract_labels is the trigger, so first
         // deploy auto-backfills and re-runs are no-ops. `LIMIT batch_size`
         // bounds how many we resolve per poll; each is upserted as it resolves.
-        let mut rows: Vec<(String,)> = sqlx::query_as(unlabelled_recipients_sql())
-        .bind(chain_id)
-        .bind(batch_size)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+        //
+        // With `contract_labels_keyset` the recipients of NEW txs are read first through a slot
+        // cursor (they are the only way a recipient can appear), and the full walk over every
+        // distinct recipient runs only while a pass is in progress or when the last one finished
+        // `contract_labels_walk_secs` ago. It re-offers the addresses whose resolution failed.
+        let mut tail_cursor_next: Option<i64> = None;
+        let mut rows: Vec<(String,)> = if keyset {
+            let (tail, moved) = tail_new_recipients_poll(&pool, chain_id, batch_size).await;
+            tail_cursor_next = moved;
+            let mut found: Vec<(String,)> = tail.into_iter().map(|a| (a,)).collect();
+            let in_progress = !recipient_cursor.is_empty();
+            let since = last_walk.map(|t| t.elapsed());
+            if walk_due(in_progress, since, walk_interval) {
+                match sqlx::query_as::<_, (String,)>(unlabelled_recipients_after_sql())
+                    .bind(chain_id)
+                    .bind(batch_size)
+                    .bind(&recipient_cursor)
+                    .fetch_all(&pool)
+                    .await
+                {
+                    Ok(polled) => {
+                        let addrs: Vec<String> = polled.iter().map(|r| r.0.clone()).collect();
+                        recipient_cursor = next_recipient_cursor(&addrs, batch_size);
+                        if recipient_cursor.is_empty() {
+                            // A short poll reached the end of the recipient list: pass finished.
+                            last_walk = Some(std::time::Instant::now());
+                            store_cursor_row(&pool, chain_id, WALK_WORKER, 0).await;
+                        }
+                        for r in polled {
+                            if !found.iter().any(|f| f.0 == r.0) {
+                                found.push(r);
+                            }
+                        }
+                    }
+                    // A failed read does not finish the walk; the cursor stays and the next poll retries.
+                    Err(e) => warn!(worker = "contract_labels", error = %e, "recipient walk failed"),
+                }
+            }
+            found
+        } else {
+            sqlx::query_as(unlabelled_recipients_sql())
+                .bind(chain_id)
+                .bind(batch_size)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default()
+        };
 
         // Backfill has_code onto rows that predate the column (has_code IS NULL)
         // by re-resolving them, so is_contract can key on ground-truth code
         // presence instead of label presence. Bounded per poll; the NULL set
-        // drains to empty and this becomes a no-op. Every new row is written
-        // with has_code from the start, so only the pre-column backlog needs it.
-        let backfill: Vec<(String,)> = sqlx::query_as(
-            "SELECT address FROM rome_via.contract_labels
-              WHERE chain_id = $1 AND has_code IS NULL
-              LIMIT $2",
-        )
-        .bind(chain_id)
-        .bind(batch_size)
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
-        rows.extend(backfill);
+        // drains to empty and this becomes a no-op.
+        // It runs on every poll in both modes: contract_creation and arena_apps insert rows
+        // without has_code, which neither the tail nor the walk offers (they are labelled rows).
+        // With `contract_labels_backfill_idle` a run that found nothing is skipped for a while.
+        let now = std::time::Instant::now();
+        if backfill_gate.due(now) {
+            let backfill = has_code_backfill(&pool, chain_id, batch_size).await;
+            backfill_gate.record(backfill.len(), now);
+            rows.extend(backfill);
+        }
 
         if rows.is_empty() {
+            if let Some(next) = tail_cursor_next {
+                store_cursor_row(&pool, chain_id, TAIL_WORKER, next).await;
+            }
             tokio::time::sleep(poll_interval).await;
             continue;
         }
@@ -355,6 +657,11 @@ pub async fn run(
                 provenance,
             )
             .await;
+        }
+        // The tail cursor moves after its recipients were resolved, so a restart in between
+        // reads them again.
+        if let Some(next) = tail_cursor_next {
+            store_cursor_row(&pool, chain_id, TAIL_WORKER, next).await;
         }
 
         tokio::time::sleep(poll_interval).await;
@@ -491,7 +798,7 @@ fn should_upsert(
 /// What a `getCode` result tells us about an address, before any `name()` /
 /// `symbol()` calls. Lets the I/O-free decision be unit-tested.
 #[derive(Debug, PartialEq, Eq)]
-enum CodeKind {
+pub(crate) enum CodeKind {
     /// `eth_getCode` itself failed (RPC error) — nothing observed.
     RpcFailure,
     /// `getCode` returned empty (`""` / `0x`): definitively an EOA, not a
@@ -506,7 +813,7 @@ enum CodeKind {
 /// code is empty / `"0x"` = EOA; otherwise a contract carrying its bytecode.
 ///
 /// Pure function — fully unit-testable.
-fn classify_code(code: Option<String>) -> CodeKind {
+pub(crate) fn classify_code(code: Option<String>) -> CodeKind {
     match code {
         None => CodeKind::RpcFailure,
         Some(c) => {
@@ -673,7 +980,7 @@ fn contract_tuple(
 }
 
 /// eth_getCode for the bytecode-fingerprint fallback.
-async fn eth_get_code(client: &reqwest::Client, proxy_url: &str, address: &str) -> Option<String> {
+pub(crate) async fn eth_get_code(client: &reqwest::Client, proxy_url: &str, address: &str) -> Option<String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -701,6 +1008,101 @@ mod tests {
     /// most expensive when there is none.
     ///
     /// Uses the existing ix_evm_tx_to (chain_id, to_addr) index; no migration needed.
+    /// `[features] contract_labels_keyset`: the keyset query is the same index walk, seeded
+    /// strictly after the cursor, with the same exclusion of labelled recipients.
+    #[test]
+    fn keyset_query_is_the_same_walk_resumed_after_the_cursor() {
+        let q = super::unlabelled_recipients_after_sql();
+        assert!(q.contains("WITH RECURSIVE"), "{q}");
+        assert!(!q.contains("SELECT DISTINCT"), "{q}");
+        assert!(
+            q.contains("to_addr IS NOT NULL AND to_addr > $3"),
+            "the seed must start strictly after the cursor: {q}"
+        );
+        assert!(q.contains("NOT EXISTS"), "labelled recipients stay excluded: {q}");
+        assert!(q.contains("LIMIT $2"), "{q}");
+        assert!(q.matches("LIMIT 1").count() >= 2, "{q}");
+        // The original has no cursor: it is the query that restarts at the lowest address.
+        assert!(!super::unlabelled_recipients_sql().contains("$3"));
+    }
+
+    #[test]
+    fn tail_query_reads_new_txs_by_slot_and_flags_labelled_recipients() {
+        let q = super::TAIL_RECIPIENTS_SQL;
+        assert!(q.contains("t.slot_number > $2 AND t.slot_number <= $3"), "{q}");
+        assert!(q.contains("ORDER BY t.slot_number"), "{q}");
+        assert!(q.contains("LIMIT $4"), "{q}");
+        assert!(q.contains("EXISTS (SELECT 1 FROM rome_via.contract_labels"), "{q}");
+        assert!(!q.contains("RECURSIVE"), "the tail never walks the recipient list: {q}");
+    }
+
+    #[test]
+    fn walk_runs_in_progress_or_when_the_last_pass_is_old_or_missing() {
+        use std::time::Duration;
+        let hour = Duration::from_secs(3600);
+        assert!(super::walk_due(true, Some(Duration::from_secs(1)), hour), "in progress");
+        assert!(super::walk_due(false, None, hour), "never walked");
+        assert!(super::walk_due(false, Some(hour), hour), "exactly one interval ago");
+        assert!(!super::walk_due(false, Some(Duration::from_secs(60)), hour), "finished a minute ago");
+    }
+
+    /// `contract_labels_backfill_idle` off: the backfill is due on every poll, whatever it found.
+    #[test]
+    fn backfill_gate_off_is_always_due() {
+        let t = std::time::Instant::now();
+        let mut g = super::BackfillGate::new(None);
+        assert!(g.due(t));
+        g.record(0, t);
+        assert!(g.due(t), "an empty run changes nothing with the switch off");
+    }
+
+    /// On: an empty run rests for the idle time, a run that found rows does not.
+    #[test]
+    fn backfill_gate_rests_after_an_empty_run_only() {
+        let t = std::time::Instant::now();
+        let idle = Duration::from_secs(600);
+        let mut g = super::BackfillGate::new(Some(idle));
+        assert!(g.due(t), "never ran");
+        g.record(0, t);
+        assert!(!g.due(t + Duration::from_secs(599)));
+        assert!(g.due(t + idle), "exactly the idle time later");
+        g.record(3, t + idle);
+        assert!(g.due(t + idle), "a run that found rows is followed by the next poll's run");
+    }
+
+    #[test]
+    fn tail_cursor_goes_to_synced_after_a_short_batch_and_defers_the_top_slot_of_a_full_one() {
+        assert_eq!(super::tail_cursor_after(&[], 4, 900), 900);
+        assert_eq!(super::tail_cursor_after(&[10, 11], 4, 900), 900);
+        assert_eq!(super::tail_cursor_after(&[10, 10, 11, 11], 4, 900), 10);
+        assert_eq!(super::tail_cursor_after(&[10, 20, 30, 40], 4, 25), 25, "never past synced");
+    }
+
+    #[test]
+    fn tail_recipients_are_distinct_unlabelled_non_null_and_stop_at_the_process_count() {
+        let rows: Vec<(i64, Option<String>, bool)> = vec![
+            (10, Some("0xa".into()), false),
+            (10, Some("0xa".into()), false),
+            (11, Some("0xb".into()), true),
+            (11, None, false),
+            (12, Some("0xc".into()), false),
+        ];
+        assert_eq!(super::tail_new_recipients(&rows, 5), vec!["0xa", "0xc"]);
+        assert_eq!(super::tail_new_recipients(&rows, 4), vec!["0xa"], "deferred rows are not processed");
+        assert!(super::tail_new_recipients(&rows, 0).is_empty());
+    }
+
+    #[test]
+    fn next_recipient_cursor_resumes_after_a_full_poll_and_wraps_after_a_short_one() {
+        let polled: Vec<String> = ["0x01", "0x02", "0x03"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::next_recipient_cursor(&polled, 3), "0x03");
+        assert_eq!(super::next_recipient_cursor(&polled, 4), "", "short poll: start over");
+        assert_eq!(super::next_recipient_cursor(&[], 3), "");
+        assert_eq!(super::next_recipient_cursor(&polled, 0), "");
+        // "" sorts below every address, so the walk from "" is the walk from the lowest.
+        assert!("" < "0x00");
+    }
+
     #[test]
     fn unlabelled_recipients_query_walks_the_index() {
         let q = super::unlabelled_recipients_sql();

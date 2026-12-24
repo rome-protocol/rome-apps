@@ -58,9 +58,129 @@ pub(crate) fn plan_batch(slots: &[i64], batch_size: usize) -> BatchPlan {
     BatchPlan { process_count: cut, new_cursor: slots[cut - 1], giant_slot: false }
 }
 
+/// `[features] batch_trace_cursor`: a stored cursor is only trusted up to the slot `via-sync` has
+/// copied `evm_tx_sol_tx` to. Unknown sync progress (`None`) trusts nothing (0), which is the
+/// walk from the lowest slot the worker did before the switch existed.
+pub fn cap_to_synced(cursor: i64, synced: Option<i64>) -> i64 {
+    cursor.min(synced.unwrap_or(0)).max(0)
+}
+
+/// `[features] batch_trace_cursor`: the slot the candidate query starts above. The stored cursor
+/// capped to the synced slot ([`cap_to_synced`]), moved up to just below the RPC node's first
+/// available block (`rpc_first`): a leg below it cannot be fetched from this RPC, so asking for
+/// it only costs null `getTransaction` calls on every poll. Never above the synced slot, so a
+/// leg sync has not written yet is never skipped. `None` (floor unknown, or the call failed) is
+/// the capped cursor, as before.
+pub fn start_above(stored: i64, synced: Option<i64>, rpc_first: Option<i64>) -> i64 {
+    let capped = cap_to_synced(stored, synced);
+    match rpc_first {
+        Some(f) => capped.max(f - 1).min(synced.unwrap_or(0)),
+        None => capped,
+    }
+}
+
+/// `[features] batch_trace_cursor`: the cursor to store after a poll of the batch_trace worker.
+///
+/// `slots` are the slots of the fetched legs (ascending), `synced` the sync progress read BEFORE
+/// the fetch, `earliest_miss_slot` the lowest slot of a leg this poll could not resolve.
+///
+/// - Fewer legs than `batch_size` (or none): every untraced leg up to the synced slot was in
+///   the batch, so the cursor can go to the synced slot.
+/// - A full batch: the top slot may have been cut by `LIMIT`, so the cursor stops before it
+///   ([`plan_batch`]) and never passes the synced slot.
+/// - A full batch that is one slot (`giant_slot`): the cursor stops below that slot, so its
+///   untraced legs beyond the batch are asked for again.
+/// - An unresolved leg keeps the cursor below its slot, so it is asked for again.
+pub fn trace_cursor_after(
+    slots: &[i64],
+    batch_size: usize,
+    synced: Option<i64>,
+    earliest_miss_slot: Option<i64>,
+) -> i64 {
+    let synced_to = synced.unwrap_or(0);
+    let base = if slots.len() < batch_size {
+        synced_to
+    } else {
+        let plan = plan_batch(slots, batch_size);
+        // A giant slot is not fully in the batch: hold below it so the anti-join serves the rest.
+        let cursor = if plan.giant_slot { plan.new_cursor - 1 } else { plan.new_cursor };
+        cursor.min(synced_to)
+    };
+    match earliest_miss_slot {
+        Some(slot) => base.min(slot - 1),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{plan_batch, BatchPlan};
+    use super::{cap_to_synced, plan_batch, start_above, trace_cursor_after, BatchPlan};
+
+    #[test]
+    fn stored_cursor_is_trusted_only_up_to_the_synced_slot() {
+        assert_eq!(cap_to_synced(500, Some(900)), 500);
+        assert_eq!(cap_to_synced(500, Some(300)), 300, "sync behind the cursor: walk from sync");
+        assert_eq!(cap_to_synced(500, None), 0, "sync progress unknown: no cursor");
+        assert_eq!(cap_to_synced(-5, Some(10)), 0);
+    }
+
+    #[test]
+    fn start_above_without_a_floor_is_the_capped_cursor() {
+        assert_eq!(start_above(500, Some(900), None), 500);
+        assert_eq!(start_above(500, Some(300), None), 300);
+        assert_eq!(start_above(500, None, None), 0);
+    }
+
+    #[test]
+    fn start_above_jumps_to_just_below_a_floor_above_the_cursor() {
+        assert_eq!(start_above(500, Some(900), Some(700)), 699);
+        // A floor at or below the cursor changes nothing.
+        assert_eq!(start_above(500, Some(900), Some(400)), 500);
+        assert_eq!(start_above(500, Some(900), Some(501)), 500);
+    }
+
+    #[test]
+    fn start_above_never_passes_the_synced_slot() {
+        assert_eq!(start_above(500, Some(900), Some(5_000)), 900, "floor above synced: synced");
+        assert_eq!(start_above(500, None, Some(700)), 0, "no sync progress: 0");
+    }
+
+    #[test]
+    fn trace_cursor_goes_to_synced_when_nothing_is_left_above_it() {
+        assert_eq!(trace_cursor_after(&[], 8, Some(900), None), 900);
+        assert_eq!(trace_cursor_after(&[10, 11, 12], 8, Some(900), None), 900);
+    }
+
+    #[test]
+    fn trace_cursor_defers_the_top_slot_of_a_full_batch_and_never_passes_synced() {
+        // Full batch of 5: slot 11 may have been cut, so the cursor stops at 10.
+        assert_eq!(trace_cursor_after(&[10, 10, 11, 11, 11], 5, Some(900), None), 10);
+        // The batch reaches past the synced slot (sync is mid-write): stop at synced.
+        assert_eq!(trace_cursor_after(&[10, 20, 30], 3, Some(15), None), 15);
+        assert_eq!(trace_cursor_after(&[10, 20, 30], 3, Some(900), None), 20);
+    }
+
+    #[test]
+    fn trace_cursor_holds_below_a_giant_slot_so_its_tail_is_fetched_again() {
+        assert_eq!(trace_cursor_after(&[7, 7, 7], 3, Some(900), None), 6);
+        assert_eq!(trace_cursor_after(&[7, 7, 7], 3, Some(5), None), 5, "still never passes synced");
+        // A miss in it keeps the cursor at or below the same point.
+        assert_eq!(trace_cursor_after(&[7, 7, 7], 3, Some(900), Some(7)), 6);
+    }
+
+    #[test]
+    fn trace_cursor_stays_below_an_unresolved_leg() {
+        assert_eq!(trace_cursor_after(&[10, 11, 12], 8, Some(900), Some(11)), 10);
+        assert_eq!(trace_cursor_after(&[10, 10, 11, 11, 11], 5, Some(900), Some(10)), 9);
+        // A miss above the plan cursor changes nothing.
+        assert_eq!(trace_cursor_after(&[10, 10, 11, 11, 11], 5, Some(900), Some(12)), 10);
+    }
+
+    #[test]
+    fn trace_cursor_without_sync_progress_never_moves() {
+        assert_eq!(trace_cursor_after(&[10, 11], 8, None, None), 0);
+        assert_eq!(trace_cursor_after(&[10, 10, 11], 3, None, None), 0);
+    }
 
     /// Partial batch (len < batch_size) ⇒ caught up: process everything, cursor
     /// = last (highest) slot.

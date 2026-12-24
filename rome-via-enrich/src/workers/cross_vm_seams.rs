@@ -32,7 +32,7 @@
 //! history — adding a derived column, changing the classifier — needs a backfill
 //! migration; assuming this sweep will get to it eventually is wrong (migration 0226
 //! exists because 0225 made exactly that mistake).
-use rome_via_classify::{classify, is_oracle_method, seams, ClassifyInput, SeamInput};
+use rome_via_classify::{classify, is_oracle_method_with, seams, ClassifyInput, SeamInput};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use std::time::Duration;
@@ -87,8 +87,9 @@ struct Crossing {
     is_oracle: bool,
 }
 
-/// Decide whether a transaction crosses a seam. Returns the seam labels, empty when it
-/// is an ordinary EVM transaction (the overwhelmingly common case).
+/// [`crossing_of_with`] with `atlas_book_oracle` off: what the worker did before the switch.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn crossing_of(
     tx_type: &str,
     method: &str,
@@ -102,6 +103,30 @@ fn crossing_of(
     input_len: Option<i32>,
     has_cpi_target: bool,
 ) -> Vec<String> {
+    crossing_of_with(
+        tx_type, method, to_addr, value_wei, tx_type_byte, solana_leg_count, tx_result,
+        origination, solana_signer, input_len, has_cpi_target, false,
+    )
+}
+
+/// Decide whether a transaction crosses a seam. Returns the seam labels, empty when it
+/// is an ordinary EVM transaction (the overwhelmingly common case). `atlas_oracle` is
+/// `[features] atlas_book_oracle`.
+#[allow(clippy::too_many_arguments)]
+fn crossing_of_with(
+    tx_type: &str,
+    method: &str,
+    to_addr: Option<&str>,
+    value_wei: &str,
+    tx_type_byte: Option<i16>,
+    solana_leg_count: usize,
+    tx_result: Option<&Value>,
+    origination: &str,
+    solana_signer: Option<&str>,
+    input_len: Option<i32>,
+    has_cpi_target: bool,
+    atlas_oracle: bool,
+) -> Vec<String> {
     let to_lower = to_addr.map(|s| s.to_ascii_lowercase());
     let action_tags = classify(&ClassifyInput {
         tx_type,
@@ -112,6 +137,7 @@ fn crossing_of(
         solana_leg_count,
         logs: tx_result.and_then(|v| v.get("logs")),
         input_len,
+        atlas_oracle,
     });
     // Mirrors addresses.rs: a synthetic (Solana-controlled) sender is a non-ecdsa tx
     // carrying a solana_signer.
@@ -169,12 +195,13 @@ async fn write_batch(pool: &PgPool, chain_id: i64, worker: &str, rows: &[Crossin
 
 /// Examine one batch starting strictly after `from_slot`; persist any crossings and
 /// advance `worker`'s cursor to the highest slot seen. Returns (rows examined, max slot).
-async fn process_batch(
+pub async fn process_batch(
     pool: &PgPool,
     chain_id: i64,
     worker: &str,
     from_slot: i64,
     batch_size: i64,
+    atlas_oracle: bool,
 ) -> anyhow::Result<(usize, i64)> {
     // Propagate, never swallow: a silently-empty result is indistinguishable from
     // "caught up", so a failing query would leave the worker looking healthy while
@@ -191,7 +218,7 @@ async fn process_batch(
         let slot: i64 = r.get("slot_number");
         max_slot = max_slot.max(slot);
         let tx_result: Option<Value> = r.try_get("tx_result").ok().flatten();
-        let seam_list = crossing_of(
+        let seam_list = crossing_of_with(
             &r.get::<String, _>("rome_tx_type"),
             &r.get::<String, _>("method"),
             r.try_get::<Option<String>, _>("to_addr").ok().flatten().as_deref(),
@@ -203,6 +230,7 @@ async fn process_batch(
             r.try_get::<Option<String>, _>("solana_signer").ok().flatten().as_deref(),
             r.try_get::<Option<i32>, _>("input_len").ok().flatten(),
             r.try_get::<bool, _>("has_cpi_target").unwrap_or(false),
+            atlas_oracle,
         );
         if seam_list.is_empty() {
             continue; // ordinary EVM tx — the feed does not record it
@@ -212,8 +240,9 @@ async fn process_batch(
             slot_number: slot,
             tx_idx: r.get("tx_idx"),
             seams: seam_list,
-            is_oracle: is_oracle_method(
+            is_oracle: is_oracle_method_with(
                 r.try_get::<Option<String>, _>("method_id").ok().flatten().as_deref(),
+                atlas_oracle,
             ),
         });
     }
@@ -227,13 +256,14 @@ pub async fn run(
     chain_id: i64,
     poll_interval: Duration,
     batch_size: i64,
+    atlas_oracle: bool,
 ) -> anyhow::Result<()> {
     loop {
         // ── forward: strictly `slot > cursor`, so the cursor always advances and a
         //    backlog drains. Bounded by the backlog, not by the poll interval. ──
         let mut cursor = read_cursor(&pool, chain_id, FORWARD).await?;
         loop {
-            let (n, max_slot) = process_batch(&pool, chain_id, FORWARD, cursor, batch_size).await?;
+            let (n, max_slot) = process_batch(&pool, chain_id, FORWARD, cursor, batch_size, atlas_oracle).await?;
             // No rows, or a batch that could not advance the slot cursor (every row in
             // it shares one slot) — either way there is nothing further to drain.
             if n == 0 || max_slot <= cursor {
@@ -253,7 +283,7 @@ pub async fn run(
         if recheck < window_start || recheck >= tip {
             recheck = window_start; // wrap to the start of the window
         }
-        let (n, max_slot) = process_batch(&pool, chain_id, RECHECK, recheck, batch_size).await?;
+        let (n, max_slot) = process_batch(&pool, chain_id, RECHECK, recheck, batch_size, atlas_oracle).await?;
         if n == 0 || max_slot <= recheck {
             // Window exhausted — restart the sweep on the next poll.
             write_batch(&pool, chain_id, RECHECK, &[], window_start).await?;
@@ -352,5 +382,24 @@ mod tests {
         // Measured on hadrian: 114 crossings out of 3,089,556 txs.
         let (crossings, total) = (114.0, 3_089_556.0);
         assert!(crossings / total < 0.001, "if crossings ever approach chain rate, revisit the shape");
+    }
+
+    #[test]
+    fn atlas_update_crossing_is_the_same_seam_with_the_switch_on_or_off() {
+        // A Solana-originated AtlasBook update(bytes4[]): a sol_to_evm crossing either way. The
+        // switch only decides is_oracle (a column, set from the selector) and the oracle tag.
+        let (to, sig) = (Some("0xaf802e6a32a2341f9d8a893a32f390887a3a3e71"), Some("SoLsig"));
+        let off = crossing_of("Rhea", "update(bytes4[])", to, "0", None, 0, None, "solana_unsigned", sig, None, false);
+        let on = crossing_of_with("Rhea", "update(bytes4[])", to, "0", None, 0, None, "solana_unsigned", sig, None, false, true);
+        assert_eq!(off, vec!["sol_to_evm"]);
+        assert_eq!(on, off);
+    }
+
+    #[test]
+    fn is_oracle_is_decided_by_the_selector_and_the_switch() {
+        assert!(!is_oracle_method_with(Some("0xb316a698"), false), "off: today's set");
+        assert!(is_oracle_method_with(Some("0xb316a698"), true));
+        assert!(is_oracle_method_with(Some("0xae27861b"), false));
+        assert!(!is_oracle_method_with(Some("0xa9059cbb"), true));
     }
 }

@@ -31,6 +31,7 @@ pub async fn run(
     let interval = std::time::Duration::from_millis(cfg.poll_interval_base_ms());
     let chain_id = cfg.chain_id as i64;
     let batch_size = cfg.batch_size;
+    let badge_oracle_set = cfg.features.badge_oracle_set;
 
     // Consecutive wakes that found nothing. Drives the idle backoff below; any work
     // at all resets it, so a busy chain is never throttled.
@@ -45,7 +46,7 @@ pub async fn run(
         let mut did_work = false;
         loop {
             let before = cursors_sum(&target, chain_id).await.unwrap_or(0);
-            if let Err(e) = sync_cycle(&source, &target, chain_id, batch_size).await {
+            if let Err(e) = sync_cycle(&source, &target, chain_id, batch_size, badge_oracle_set).await {
                 tracing::error!(?e, "sync cycle error — will retry");
                 // An error is not idleness: retry at base cadence rather than
                 // backing off away from a chain that may be producing fine.
@@ -121,6 +122,7 @@ async fn sync_cycle(
     target: &PgPool,
     chain_id: i64,
     batch_size: i64,
+    badge_oracle_set: bool,
 ) -> anyhow::Result<()> {
     // Best-effort: a failure here must not abort a cycle that would otherwise
     // sync data. Worst case the explorer reports lag unknown and stays silent.
@@ -135,7 +137,7 @@ async fn sync_cycle(
         .context("sync_eth_block")?;
     sync_eth_block_txs(source, target, chain_id, batch_size).await
         .context("sync_eth_block_txs")?;
-    sync_evm_tx(source, target, chain_id, batch_size).await
+    sync_evm_tx(source, target, chain_id, batch_size, badge_oracle_set).await
         .context("sync_evm_tx")?;
     sync_evm_tx_result(source, target, chain_id, batch_size).await
         .context("sync_evm_tx_result")?;
@@ -1044,6 +1046,7 @@ async fn sync_evm_tx(
     target: &PgPool,
     chain_id: i64,
     batch_size: i64,
+    badge_oracle_set: bool,
 ) -> anyhow::Result<()> {
     let table = "evm_tx";
     let cursor = read_cursor(source, target, chain_id, table).await?;
@@ -1215,17 +1218,18 @@ async fn sync_evm_tx(
     }
 
     // NOTIFY SSE listeners only when this batch contained a non-oracle tx.
-    // Pure oracle-keeper batches (method_id 0xf8ac93e8) are skipped so the
+    // Pure oracle-keeper batches (0xf8ac93e8; with [features] badge_oracle_set also
+    // 0xae27861b and 0xb316a698) are skipped so the
     // explorer's "new tx" badge and live-feed refetch don't fire on keeper noise.
     // Full table of tx hashes omitted to stay within 8KB Postgres NOTIFY limit;
     // SSE handlers query the DB for fresh data on each event.
-    if let Some(last_hash) = pick_new_tx_notify_hash(&batch_for_notify) {
+    if let Some(last_hash) = pick_new_tx_notify_hash_with(&batch_for_notify, badge_oracle_set) {
         let notify_payload = new_tx_notify_payload(
             chain_id,
             &last_hash,
             cursor + 1,
             max_slot,
-            non_oracle_count(&batch_for_notify),
+            non_oracle_count_with(&batch_for_notify, badge_oracle_set),
         );
         let _ = sqlx::query(&format!(
             "SELECT pg_notify('rome_via_new_tx', '{}')",
@@ -1525,6 +1529,18 @@ fn non_oracle_count(batch: &[(String, Option<String>)]) -> usize {
         .count()
 }
 
+/// [`non_oracle_count`] for the `badge_oracle_set` switch: on, every selector of
+/// `is_oracle_method_with(.., true)` is left out; off, exactly [`non_oracle_count`].
+fn non_oracle_count_with(batch: &[(String, Option<String>)], badge_oracle_set: bool) -> usize {
+    if !badge_oracle_set {
+        return non_oracle_count(batch);
+    }
+    batch
+        .iter()
+        .filter(|(_, m)| !rome_via_classify::is_oracle_method_with(m.as_deref(), true))
+        .count()
+}
+
 /// SSE payload for `rome_via_new_block`.
 ///
 /// Carries the RANGE, not just the endpoint. One event means a whole pass landed,
@@ -1573,6 +1589,22 @@ fn pick_new_tx_notify_hash(batch: &[(String, Option<String>)]) -> Option<String>
         .iter()
         .rev()
         .find(|(_, m)| m.as_deref() != Some(ORACLE_REFRESH_SELECTOR))
+        .map(|(h, _)| h.clone())
+}
+
+/// [`pick_new_tx_notify_hash`] for the `badge_oracle_set` switch: on, every selector of
+/// `is_oracle_method_with(.., true)` is skipped; off, exactly [`pick_new_tx_notify_hash`].
+fn pick_new_tx_notify_hash_with(
+    batch: &[(String, Option<String>)],
+    badge_oracle_set: bool,
+) -> Option<String> {
+    if !badge_oracle_set {
+        return pick_new_tx_notify_hash(batch);
+    }
+    batch
+        .iter()
+        .rev()
+        .find(|(_, m)| !rome_via_classify::is_oracle_method_with(m.as_deref(), true))
         .map(|(h, _)| h.clone())
 }
 
@@ -1946,6 +1978,41 @@ mod tests {
         assert_eq!(count, 1);
         let (tx_idx, instr_idx): (i32, i32) = sqlx::query_as::<_, (i32, i32)>("SELECT tx_idx, instr_idx FROM rome_via.evm_tx_sol_tx WHERE chain_id=$1").bind(chain_id).fetch_one(&pool).await.unwrap();
         assert_eq!((tx_idx, instr_idx), (5, 6)); // last wins
+    }
+
+    /// One Solana signature can carry several EVM txs, one row each. The unique
+    /// index on (chain_id, slot_number, sol_signature) is gone (0022), so all rows are kept, and a
+    /// re-sync refreshes each row's ordinals.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn evm_tx_sol_tx_keeps_several_evm_txs_per_signature() {
+        let Some(pool) = test_pool().await else { return };
+        let chain_id = 200010i64;
+        let row = |hash: &str, instr_idx: i32| super::EvmTxSolTxRow {
+            evm_tx_hash: hash.into(),
+            sol_signature: "SIG".into(),
+            slot_number: 10,
+            tx_idx: 0,
+            instr_idx,
+        };
+        super::batch_upsert_evm_tx_sol_tx(&pool, chain_id, &[row("0xa", 0), row("0xb", 1), row("0xc", 2)])
+            .await
+            .unwrap();
+        // The same three again in another pass, ordinals changed.
+        super::batch_upsert_evm_tx_sol_tx(&pool, chain_id, &[row("0xa", 5), row("0xb", 6), row("0xc", 7)])
+            .await
+            .unwrap();
+        let rows: Vec<(String, i32)> = sqlx::query_as::<_, (String, i32)>(
+            "SELECT evm_tx_hash, instr_idx FROM rome_via.evm_tx_sol_tx WHERE chain_id=$1 ORDER BY evm_tx_hash",
+        )
+        .bind(chain_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![("0xa".to_string(), 5), ("0xb".to_string(), 6), ("0xc".to_string(), 7)]
+        );
     }
 
     /// priority_fee extraction from the gas_report JSONB: hex string (ethers U256
@@ -2345,5 +2412,71 @@ mod tests {
     fn pick_notify_hash_empty_is_none() {
         let batch: Vec<(String, Option<String>)> = vec![];
         assert_eq!(super::pick_new_tx_notify_hash(&batch), None);
+    }
+
+    // ── badge_oracle_set: the badge leaves out all three oracle selectors ─────
+
+    const LEGACY: &str = "0xf8ac93e8";
+    const PRICEBOOK: &str = "0xae27861b";
+    const ATLAS: &str = "0xb316a698";
+
+    fn tx(h: &str, m: &str) -> (String, Option<String>) {
+        (h.to_string(), Some(m.to_string()))
+    }
+
+    /// Off: PriceBook and Atlas still count and still announce, as today.
+    #[test]
+    fn switch_off_keeps_todays_results_for_the_new_selectors() {
+        let batch = vec![tx("h1", LEGACY), tx("h2", PRICEBOOK), tx("h3", ATLAS)];
+        assert_eq!(super::non_oracle_count_with(&batch, false), 2);
+        assert_eq!(super::non_oracle_count_with(&batch, false), super::non_oracle_count(&batch));
+        assert_eq!(super::pick_new_tx_notify_hash_with(&batch, false), Some("h3".to_string()));
+        assert_eq!(
+            super::pick_new_tx_notify_hash_with(&batch, false),
+            super::pick_new_tx_notify_hash(&batch)
+        );
+        let only_new = vec![tx("h1", PRICEBOOK), tx("h2", ATLAS)];
+        assert_eq!(super::non_oracle_count_with(&only_new, false), 2);
+        assert_eq!(super::pick_new_tx_notify_hash_with(&only_new, false), Some("h2".to_string()));
+    }
+
+    /// On: refreshAll and Atlas update leave the count and the announced hash.
+    #[test]
+    fn switch_on_excludes_pricebook_and_atlas_from_count_and_hash() {
+        let batch = vec![
+            tx("h1", "0xa9059cbb"),
+            tx("h2", PRICEBOOK),
+            tx("h3", ATLAS),
+            tx("h4", LEGACY),
+            ("h5".to_string(), None),
+            tx("h6", PRICEBOOK),
+        ];
+        assert_eq!(super::non_oracle_count_with(&batch, true), 2);
+        assert_eq!(super::pick_new_tx_notify_hash_with(&batch, true), Some("h5".to_string()));
+        let batch = vec![tx("h1", "0x095ea7b3"), tx("h2", ATLAS), tx("h3", PRICEBOOK)];
+        assert_eq!(super::pick_new_tx_notify_hash_with(&batch, true), Some("h1".to_string()));
+    }
+
+    /// On: a batch of only oracle txs, in any mix of the three, notifies nothing.
+    #[test]
+    fn switch_on_all_oracle_batch_notifies_nothing() {
+        let sels = [LEGACY, PRICEBOOK, ATLAS];
+        for a in sels {
+            for b in sels {
+                let batch = vec![tx("h1", a), tx("h2", b)];
+                assert_eq!(super::pick_new_tx_notify_hash_with(&batch, true), None, "{a} {b}");
+                assert_eq!(super::non_oracle_count_with(&batch, true), 0, "{a} {b}");
+            }
+        }
+        assert_eq!(super::pick_new_tx_notify_hash_with(&[], true), None);
+        assert_eq!(super::non_oracle_count_with(&[], true), 0);
+    }
+
+    /// On: everything that is not an oracle selector still counts (no method, other selectors).
+    #[test]
+    fn switch_on_still_counts_real_txs() {
+        let batch = vec![tx("h1", "0xa9059cbb"), ("h2".to_string(), None), tx("h3", "0xb316a699")];
+        assert_eq!(super::non_oracle_count_with(&batch, true), 3);
+        assert_eq!(super::pick_new_tx_notify_hash_with(&batch, true), Some("h3".to_string()));
     }
 }

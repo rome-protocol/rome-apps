@@ -1,5 +1,8 @@
 use {
-    super::{CallRequest, RomeServer},
+    super::{
+        pre_ix::{select as select_pre_ix, target_address, Selected},
+        CallRequest, PreInstructionOpts, RomeServer,
+    },
     crate::{
         error::{ApiError, Result},
         proxy::Proxy,
@@ -11,7 +14,10 @@ use {
         emulator,
         error::RomeEvmError,
         rome_evm::{state::pda::Pda, H160 as RomeH160},
-        tx::TxBuilder,
+        tx::{
+            pre_ix::{emulate_call_accounts_after, RpcBoundedReader},
+            TxBuilder,
+        },
         util::RomeEvmUtil,
         BuildInfo, RomeEVMClient,
     },
@@ -215,6 +221,11 @@ pub struct UnsignedV1Plan {
     #[serde(rename = "recentBlockhash")]
     pub recent_blockhash: String,
     pub transactions: Vec<String>,
+    /// The EVM tx id of the execution, as the SDK's compose returned it: the signing hash
+    /// `keccak256(0x02 || body)` (today's id), or the sender-bound id once
+    /// `solana_v1_sender_bound_id` is in force. Always present.
+    #[serde(rename = "evmTxHash")]
+    pub evm_tx_hash: TxHash,
 }
 
 /// A complete atomic generic-`DoTx` V1 wire message, prefixed with the
@@ -224,6 +235,9 @@ pub struct AtomicUnsignedV1Plan {
     #[serde(rename = "recentBlockhash")]
     pub recent_blockhash: String,
     pub transaction: String,
+    /// As in [`UnsignedV1Plan::evm_tx_hash`].
+    #[serde(rename = "evmTxHash")]
+    pub evm_tx_hash: TxHash,
 }
 
 /// A wallet-signable V1 Deposit transaction. The `amount` is wei credited to
@@ -318,12 +332,36 @@ impl RomeServer for Proxy {
         Ok(vec)
     }
 
-    #[tracing::instrument(name = "proxy::emulate_call_accounts", skip(self))]
+    #[tracing::instrument(name = "proxy::emulate_call_accounts", skip(self, opts))]
     async fn emulate_call_accounts(
         &self,
         call: CallRequest,
         payer: B58Pubkey,
+        opts: Option<PreInstructionOpts>,
     ) -> Result<Vec<AccountMetaB58>> {
+        // `opts.preInstructions`: absent or empty = `Selected::Old`, the
+        // emulation below exactly as it was. Present while `emulate_pre_instructions`
+        // is off is refused here, before any work.
+        // The profile comes from `opts.profile`, else the call's target `to`, else
+        // the built-in default.
+        let selected = select_pre_ix(
+            opts,
+            self.pre_ix.as_ref(),
+            target_address(call.to.as_ref()).as_ref(),
+        )?;
+        // The one bounded account read of the pre-instructions: built here, on the
+        // runtime, and used on the read-pool worker.
+        let is_after = matches!(selected, Selected::After(..));
+        // After: the storage and the reader come from ONE read node (`pinned`), so with
+        // `solana.rpc_urls` set one request does not read from two nodes. Old: unchanged.
+        let (storage, reader) = match &selected {
+            Selected::Old => (self.rome_evm_client.account_storage(), None),
+            Selected::After(..) => {
+                let (storage, reader) =
+                    RpcBoundedReader::pinned(self.rome_evm_client.rpc_client())?;
+                (storage, Some(reader))
+            }
+        };
         // Explicit-`from` emulation (no signature) — `call.from` is the
         // synthetic EVM address. Reuses the eth_estimateGas emulation path,
         // which resolves the account set the call touches, and returns those
@@ -331,19 +369,39 @@ impl RomeServer for Proxy {
         // enabled) so this heavy emulation can't starve the write/confirm path.
         let program_id = *self.rome_evm_client.program_id();
         let chain_id = self.rome_evm_client.chain_id();
-        let storage = self.rome_evm_client.account_storage();
         let payer_key = payer.0;
 
+        // The After branch's reader uses `Handle::block_on`: with no read pool it
+        // runs under `spawn_blocking`; the Old path stays inline as before.
         let vec = self
-            .offload(
+            .offload_blocking_without_pool(
+                is_after,
                 move || -> std::result::Result<Vec<AccountMetaB58>, RomeEvmError> {
-                    let emulation = emulator::emulate_call(
-                        &program_id,
-                        RomeEvmUtil::cast_transaction_request(&call, chain_id),
-                        storage,
-                        &payer_key,
-                    )
-                    .map_err(RomeEvmError::from)?;
+                    let emulation = match selected {
+                        Selected::Old => emulator::emulate_call(
+                            &program_id,
+                            RomeEvmUtil::cast_transaction_request(&call, chain_id),
+                            storage,
+                            &payer_key,
+                        )
+                        .map_err(RomeEvmError::from)?,
+                        // Pre-instructions first, then the call over that state; a
+                        // revert is an error (code 3), never an Ok account list.
+                        Selected::After(pre_ixs, allow) => {
+                            let reader = reader.ok_or_else(|| {
+                                RomeEvmError::Custom("account reader missing".to_string())
+                            })?;
+                            emulate_call_accounts_after(
+                                &program_id,
+                                RomeEvmUtil::cast_transaction_request(&call, chain_id),
+                                storage,
+                                &reader,
+                                &payer_key,
+                                &pre_ixs,
+                                &allow,
+                            )?
+                        }
+                    };
 
                     let mut vec = emulation
                         .accounts
@@ -593,11 +651,33 @@ impl RomeServer for Proxy {
         solana_pubkey: B58Pubkey,
         solana_signature: B58Signature,
     ) -> Result<TxHash> {
-        let result = self
-            .rome_evm_client
-            .send_transaction_ed25519(rlp, Some((solana_pubkey.0, solana_signature.0)))
-            .await
-            .map_err(ApiError::from);
+        // Failed-on-chain guards (default-off). `rlp` is already the typed envelope.
+        let guard_target = self
+            .guards
+            .enabled()
+            .then(|| crate::guards::solana_target(rlp.as_ref(), &solana_pubkey.0));
+        let in_flight = match &guard_target {
+            Some(target) => self.guard_check(target)?,
+            None => None,
+        };
+        let client = std::sync::Arc::clone(&self.rome_evm_client);
+        let send = async move {
+            client
+                .send_transaction_ed25519(rlp, Some((solana_pubkey.0, solana_signature.0)))
+                .await
+                .map_err(ApiError::from)
+        };
+        let result: Result<TxHash> = match guard_target {
+            // A guard is on: run the send in its own task so a client that
+            // disconnects mid-request cannot skip recording the failure.
+            Some(target) => {
+                self.guards
+                    .guarded_send("rome_sendUnsignedTransaction", target, in_flight, send)
+                    .await
+            }
+            // Both switches off: exactly the original path.
+            None => send.await,
+        };
         tracing::info!("rome_send_unsigned_transaction: {:?}", result);
         result
     }
@@ -609,8 +689,6 @@ impl RomeServer for Proxy {
         solana_pubkey: B58Pubkey,
         solana_signature: B58Signature,
     ) -> Result<UnsignedV1Plan> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-
         let recent_blockhash = self
             .rome_evm_client
             .rpc_client()
@@ -621,7 +699,9 @@ impl RomeServer for Proxy {
                     "get_latest_blockhash for external V1 composition: {error}"
                 )))
             })?;
-        let (_, transactions) = self
+        // The id comes from the SDK (the signing hash, or the sender-bound id once in force);
+        // the proxy never hashes the body itself.
+        let composed = self
             .rome_evm_client
             .compose_external_v1(
                 rlp,
@@ -631,20 +711,7 @@ impl RomeServer for Proxy {
             )
             .await
             .map_err(ApiError::from)?;
-        let transactions = transactions
-            .iter()
-            .map(|tx| wincode::serialize(tx).map(|bytes| STANDARD.encode(bytes)))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| {
-                ApiError::RomeEvmError(RomeEvmError::Custom(format!(
-                    "encode external V1 transaction: {error}"
-                )))
-            })?;
-
-        Ok(UnsignedV1Plan {
-            recent_blockhash: recent_blockhash.to_string(),
-            transactions,
-        })
+        unsigned_v1_plan(&recent_blockhash, composed)
     }
 
     #[tracing::instrument(name = "proxy::compose_unsigned_atomic_v1", skip(self, rlp))]
@@ -654,8 +721,6 @@ impl RomeServer for Proxy {
         solana_pubkey: B58Pubkey,
         solana_signature: B58Signature,
     ) -> Result<AtomicUnsignedV1Plan> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-
         let recent_blockhash = self
             .rome_evm_client
             .rpc_client()
@@ -666,30 +731,32 @@ impl RomeServer for Proxy {
                     "get_latest_blockhash for external V1 composition: {error}"
                 )))
             })?;
-        let transaction = self
+        let composed = self
             .rome_evm_client
-            .compose_external_atomic_v1(rlp, solana_pubkey.0, solana_signature.0, recent_blockhash)
+            .compose_external_atomic_v1_with_id(
+                rlp,
+                solana_pubkey.0,
+                solana_signature.0,
+                recent_blockhash,
+            )
+            .await
             .map_err(ApiError::from)?;
-        let transaction = wincode::serialize(&transaction)
-            .map(|bytes| STANDARD.encode(bytes))
-            .map_err(|error| {
-                ApiError::RomeEvmError(RomeEvmError::Custom(format!(
-                    "encode external atomic V1 transaction: {error}"
-                )))
-            })?;
-        Ok(AtomicUnsignedV1Plan {
-            recent_blockhash: recent_blockhash.to_string(),
-            transaction,
-        })
+        atomic_unsigned_v1_plan(&recent_blockhash, composed)
     }
 
-    #[tracing::instrument(name = "proxy::compose_external_deposit_v1", skip(self))]
+    #[tracing::instrument(name = "proxy::compose_external_deposit_v1", skip(self, opts))]
     async fn compose_external_deposit_v1(
         &self,
         solana_pubkey: B58Pubkey,
         amount: ethers::types::U256,
+        opts: Option<PreInstructionOpts>,
     ) -> Result<DepositV1Plan> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        // `opts.preInstructions`: absent or empty = `Selected::Old`, the
+        // composer call below exactly as it was.
+        // No call target here: `opts.profile`, else the built-in default.
+        let selected = select_pre_ix(opts, self.pre_ix.as_ref(), None)?;
 
         let recent_blockhash = self
             .rome_evm_client
@@ -701,11 +768,32 @@ impl RomeServer for Proxy {
                     "get_latest_blockhash for external V1 deposit: {error}"
                 )))
             })?;
-        let transaction = self
-            .rome_evm_client
-            .compose_external_deposit_v1(solana_pubkey.0, amount, recent_blockhash)
-            .await
-            .map_err(ApiError::from)?;
+        let transaction = match selected {
+            Selected::Old => self
+                .rome_evm_client
+                .compose_external_deposit_v1(solana_pubkey.0, amount, recent_blockhash)
+                .await
+                .map_err(ApiError::from)?,
+            // Same bounded read pool as `rome_emulateCallAccounts`: the SDK call
+            // runs its Mollusk work with `spawn_blocking`, which would otherwise
+            // be unbounded here.
+            Selected::After(pre_ixs, allow) => {
+                let client = self.rome_evm_client.clone();
+                let payer = solana_pubkey.0;
+                self.offload_future(async move {
+                    client
+                        .compose_external_deposit_v1_after(
+                            payer,
+                            amount,
+                            recent_blockhash,
+                            pre_ixs,
+                            allow,
+                        )
+                        .await
+                })
+                .await?
+            }
+        };
         let transaction = wincode::serialize(&transaction)
             .map(|bytes| STANDARD.encode(bytes))
             .map_err(|error| {
@@ -760,11 +848,85 @@ impl RomeServer for Proxy {
         solana_pubkey: B58Pubkey,
         solana_signature: B58Signature,
     ) -> Result<TxHash> {
-        self.rome_evm_client
-            .relay_external_v1(rlp, solana_pubkey.0, solana_signature.0)
-            .await
-            .map_err(ApiError::from)
+        // Failed-on-chain guards (default-off). The SDK relays the typed
+        // envelope `0x02 || body`; key on that so both lanes share one identity.
+        let guard_target = self.guards.enabled().then(|| {
+            let mut typed = Vec::with_capacity(rlp.len() + 1);
+            typed.push(0x02);
+            typed.extend_from_slice(rlp.as_ref());
+            crate::guards::solana_target(&typed, &solana_pubkey.0)
+        });
+        let in_flight = match &guard_target {
+            Some(target) => self.guard_check(target)?,
+            None => None,
+        };
+        let client = std::sync::Arc::clone(&self.rome_evm_client);
+        let send = async move {
+            client
+                .relay_external_v1(rlp, solana_pubkey.0, solana_signature.0)
+                .await
+                .map_err(ApiError::from)
+        };
+        let result: Result<TxHash> = match guard_target {
+            // A guard is on: run the send in its own task so a client that
+            // disconnects mid-request cannot skip recording the failure.
+            Some(target) => {
+                self.guards
+                    .guarded_send("rome_relayUnsignedV1", target, in_flight, send)
+                    .await
+            }
+            // Both switches off: exactly the original path.
+            None => send.await,
+        };
+        result
     }
+}
+
+/// The response of `rome_composeUnsignedIterativeV1` from the SDK's compose result `(id,
+/// transactions)`: the id goes out as `evmTxHash` exactly as the SDK returned it.
+fn unsigned_v1_plan(
+    recent_blockhash: &solana_sdk::hash::Hash,
+    (evm_tx_hash, transactions): (TxHash, Vec<VersionedTransaction>),
+) -> Result<UnsignedV1Plan> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let transactions = transactions
+        .iter()
+        .map(|tx| wincode::serialize(tx).map(|bytes| STANDARD.encode(bytes)))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| {
+            ApiError::RomeEvmError(RomeEvmError::Custom(format!(
+                "encode external V1 transaction: {error}"
+            )))
+        })?;
+
+    Ok(UnsignedV1Plan {
+        recent_blockhash: recent_blockhash.to_string(),
+        transactions,
+        evm_tx_hash,
+    })
+}
+
+/// The response of `rome_composeUnsignedAtomicV1` from the SDK's compose result `(id,
+/// transaction)`: the id goes out as `evmTxHash` exactly as the SDK returned it.
+fn atomic_unsigned_v1_plan(
+    recent_blockhash: &solana_sdk::hash::Hash,
+    (evm_tx_hash, transaction): (TxHash, VersionedTransaction),
+) -> Result<AtomicUnsignedV1Plan> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let transaction = wincode::serialize(&transaction)
+        .map(|bytes| STANDARD.encode(bytes))
+        .map_err(|error| {
+            ApiError::RomeEvmError(RomeEvmError::Custom(format!(
+                "encode external atomic V1 transaction: {error}"
+            )))
+        })?;
+    Ok(AtomicUnsignedV1Plan {
+        recent_blockhash: recent_blockhash.to_string(),
+        transaction,
+        evm_tx_hash,
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -792,6 +954,7 @@ mod tests {
         let plan = UnsignedV1Plan {
             recent_blockhash: "test-blockhash".to_owned(),
             transactions: vec!["AAE=".to_owned()],
+            evm_tx_hash: TxHash::from([0x11; 32]),
         };
 
         let json = serde_json::to_value(plan).expect("serializes RPC response");
@@ -801,6 +964,160 @@ mod tests {
             json.get("payer").is_none(),
             "wallet plan must not expose a proxy payer"
         );
+    }
+
+    /// `rome_buildInfo` answers build strings only; it carries no configuration, so no upstream
+    /// url (the `solana.failover` fallback among them) can appear in it. The key set is pinned:
+    /// a new field fails here and must be checked for config values first.
+    #[test]
+    fn build_info_carries_build_strings_only() {
+        let b = || BuildInfo {
+            version: "0.0.0".to_owned(),
+            compile_datetime: "2026-01-01".to_owned(),
+            git_hash: "abc".to_owned(),
+            cargo_cfg_feature: "ci".to_owned(),
+            rustc_version: "1.0".to_owned(),
+        };
+        let info = VersionInfo {
+            program: b(),
+            emulator: "0.0.0".to_owned(),
+            rome_evm_client: "0.0.0".to_owned(),
+            proxy: b(),
+        };
+        let json = serde_json::to_value(info).expect("serializes");
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&json), ["emulator", "program", "proxy", "rome_evm_client"]);
+        let build = ["cargo_cfg_feature", "compile_datetime", "git_hash", "rustc_version", "version"];
+        assert_eq!(keys(&json["proxy"]), build);
+        assert_eq!(keys(&json["program"]), build);
+        assert!(!json.to_string().contains("://"));
+    }
+
+    /// The tx id a compose returns when `solana_v1_sender_bound_id` is off (or its slot not
+    /// reached): the signing hash `keccak256(0x02 || body)`, today's id.
+    fn old_id(body: &[u8]) -> TxHash {
+        let mut typed = vec![0x02];
+        typed.extend_from_slice(body);
+        TxHash::from(ethers::utils::keccak256(typed))
+    }
+
+    /// The same id with the setting on and the slot reached: the SDK's shared-vector helper.
+    fn bound_id(body: &[u8], wallet: &Pubkey) -> TxHash {
+        rome_sdk::rome_evm_client::indexer::parsers::unsigned_tx::solana_v1_tx_id(
+            &old_id(body),
+            wallet,
+        )
+    }
+
+    fn sample_tx() -> VersionedTransaction {
+        VersionedTransaction::from(solana_sdk::transaction::Transaction::default())
+    }
+
+    /// `evmTxHash` is always present in both compose responses, a non-null 0x-prefixed
+    /// 32-byte hex string, next to the old fields (which do not change).
+    #[test]
+    fn compose_plans_always_carry_evm_tx_hash_as_a_hex_string() {
+        let blockhash = solana_sdk::hash::Hash::new_from_array([7; 32]);
+        let id = TxHash::from([0xab; 32]);
+
+        let iterative = unsigned_v1_plan(&blockhash, (id, vec![sample_tx(), sample_tx()]))
+            .expect("iterative plan");
+        let json = serde_json::to_value(&iterative).expect("serializes");
+        assert_eq!(json["evmTxHash"], format!("0x{}", "ab".repeat(32)));
+        assert_eq!(json["recentBlockhash"], blockhash.to_string());
+        assert_eq!(json["transactions"].as_array().expect("array").len(), 2);
+        assert_eq!(json.as_object().expect("object").len(), 3, "recentBlockhash, transactions, evmTxHash");
+
+        let atomic = atomic_unsigned_v1_plan(&blockhash, (id, sample_tx())).expect("atomic plan");
+        let json = serde_json::to_value(&atomic).expect("serializes");
+        assert_eq!(json["evmTxHash"], format!("0x{}", "ab".repeat(32)));
+        assert_eq!(json["recentBlockhash"], blockhash.to_string());
+        assert!(json["transaction"].is_string());
+        assert_eq!(json.as_object().expect("object").len(), 3, "recentBlockhash, transaction, evmTxHash");
+    }
+
+    /// Setting off: the SDK returns the signing hash, and `evmTxHash` is exactly that id (what
+    /// clients computed themselves until now). The wire transactions are unchanged by it.
+    #[test]
+    fn evm_tx_hash_is_the_old_id_with_the_setting_off() {
+        let blockhash = solana_sdk::hash::Hash::new_from_array([7; 32]);
+        let body = [0xc0u8, 0x01, 0x02];
+        let sdk_id = old_id(&body);
+
+        let iterative = unsigned_v1_plan(&blockhash, (sdk_id, vec![sample_tx()])).expect("plan");
+        assert_eq!(iterative.evm_tx_hash, old_id(&body));
+        let atomic = atomic_unsigned_v1_plan(&blockhash, (sdk_id, sample_tx())).expect("plan");
+        assert_eq!(atomic.evm_tx_hash, old_id(&body));
+    }
+
+    /// Setting on with the slot reached: the SDK returns the sender-bound id, and `evmTxHash` is
+    /// that id, not the signing hash. The shared vector pins the SDK helper the id comes from;
+    /// two wallets sending one body get two ids.
+    #[test]
+    fn evm_tx_hash_is_the_bound_id_with_the_setting_on() {
+        use rome_sdk::rome_evm_client::indexer::parsers::unsigned_tx::solana_v1_tx_id;
+
+        let vector = solana_v1_tx_id(&TxHash::from([0x11; 32]), &Pubkey::new_from_array([0x22; 32]));
+        assert_eq!(
+            format!("{vector:x}"),
+            "058941a9f39cf113eb00c09c504e88080690a27d80243508e5c9227a257db3a7"
+        );
+
+        let blockhash = solana_sdk::hash::Hash::new_from_array([7; 32]);
+        let body = [0xc0u8, 0x01, 0x02];
+        let wallet_a = Pubkey::new_from_array([0x22; 32]);
+        let wallet_b = Pubkey::new_from_array([0x33; 32]);
+
+        let a = atomic_unsigned_v1_plan(&blockhash, (bound_id(&body, &wallet_a), sample_tx()))
+            .expect("plan");
+        let b = unsigned_v1_plan(&blockhash, (bound_id(&body, &wallet_b), vec![sample_tx()]))
+            .expect("plan");
+        assert_eq!(a.evm_tx_hash, bound_id(&body, &wallet_a));
+        assert_eq!(b.evm_tx_hash, bound_id(&body, &wallet_b));
+        assert_ne!(a.evm_tx_hash, b.evm_tx_hash);
+        assert_ne!(a.evm_tx_hash, old_id(&body));
+    }
+
+    /// The compose handlers cannot be run here (they need a Rome program and a Solana RPC to
+    /// emulate against), so pin the wiring in the source: each takes its id from the SDK compose
+    /// result and hands the whole result to the mapping; the proxy computes no keccak for it;
+    /// and both relay RPCs return the SDK's answer as it is.
+    #[test]
+    fn handlers_take_the_id_from_the_sdk_and_compute_none() {
+        let src = include_str!("rome.rs");
+        let body = |signature: &str| -> &str {
+            let start = src.find(signature).unwrap_or_else(|| panic!("{signature} not found"));
+            let rest = &src[start + signature.len()..];
+            let end = ["\n    async fn ", "\n    #[tracing::instrument", "\n}\n"]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+
+        let iterative = body("async fn compose_unsigned_iterative_v1(");
+        assert!(iterative.contains(".compose_external_v1("));
+        assert!(iterative.contains("unsigned_v1_plan(&recent_blockhash, composed)"));
+        let atomic = body("async fn compose_unsigned_atomic_v1(");
+        assert!(atomic.contains(".compose_external_atomic_v1_with_id("));
+        assert!(atomic.contains("atomic_unsigned_v1_plan(&recent_blockhash, composed)"));
+        for handler in [iterative, atomic] {
+            assert!(!handler.contains("keccak"), "the proxy must not hash the body");
+            assert!(!handler.contains("compose_external_atomic_v1("), "the id-less compose is gone");
+        }
+
+        let relay = body("async fn relay_unsigned_v1(");
+        assert!(relay.contains(".relay_external_v1(rlp, solana_pubkey.0, solana_signature.0)"));
+        let send = body("async fn rome_send_unsigned_transaction(");
+        assert!(send.contains(".send_transaction_ed25519(rlp, Some((solana_pubkey.0, solana_signature.0)))"));
+        // Both return the guarded or plain send's result as it is: no mapping of the hash.
+        assert!(relay.trim_end().ends_with("result\n    }") || relay.contains("        result\n"));
+        assert!(send.contains("        result\n"));
     }
 
     #[test]

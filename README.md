@@ -14,6 +14,9 @@ The workspace contains:
 - a compliance audit-trail pipeline (**rome-audit**),
 - a manifest catalog service (**cardo-service**).
 
+To run your own Rome chain on this stack, read [Run your own Rome chain](docs/run-a-chain/README.md);
+its Docker Compose starter kit is in [`examples/run-a-chain`](examples/run-a-chain/README.md).
+
 > This repository is **source-available** (all rights reserved). See [License](#license).
 
 ## Contents
@@ -195,9 +198,10 @@ build together. This release was built and tested with:
 
 | Repository | Revision |
 |---|---|
-| `rome-sdk` | `8125538` |
-| `rome-evm` | tag `audited-mainnet-2026-09-22` (`644cbfd`) |
-| `mollusk` | `a1372d3` |
+| `rome-apps` | `v0.9.0` |
+| `rome-sdk` | `v0.9.0` |
+| `rome-evm` | `5ae501d` |
+| `mollusk` | `v0.9.0` |
 
 ---
 
@@ -209,9 +213,9 @@ cd rome-apps
 # All workspace binaries (default feature: ci)
 cargo build --release
 
-# Network feature flags (pick one)
-cargo build --release --features testnet
-cargo build --release --features mainnet
+# Network builds (pick one). Every crate defaults to ci, so switch the default off.
+cargo build --release --no-default-features --features testnet
+cargo build --release --no-default-features --features mainnet
 ```
 
 Binaries are written to `target/release/`: `proxy`, `hercules`, `cli`, `rome-via-api`,
@@ -222,7 +226,7 @@ Binaries are written to `target/release/`: `proxy`, `hercules`, `cli`, `rome-via
 | Feature | Applies to | Effect |
 |---|---|---|
 | `ci` (default) | all services | Build for the CI / development network configuration. |
-| `testnet` | all services | Build for testnet. |
+| `testnet` | all services | Build for testnet. A program deployed on Solana devnet uses this build too. |
 | `mainnet` | all services | Build for mainnet. |
 | `emulator-inproc` | proxy, cli | In-process emulator backend. Pulled in by the network features; shipped in the Docker image. |
 | `emulator-rpc` | proxy, cli | Adds an RPC emulator backend alongside the in-process one. At runtime, setting `EMULATOR_RPC_URL` routes read-path emulation (`eth_getBalance`, `eth_call`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`) to a standalone emulator RPC service; unset keeps the in-process backend. Not included in the Docker image. |
@@ -240,22 +244,30 @@ Unit tests need no external services. Some integration tests need PostgreSQL:
 | Crate | Tests | Requirement |
 |---|---|---|
 | `rome-audit` | `tests/*_db.rs`, `src/migrations_test.rs` | **Required.** Creates and drops a disposable database per test via the admin URL in `ROME_AUDIT_TEST_PG_ADMIN_URL` (default `postgres://postgres:test@localhost:55432/postgres`). These tests fail if Postgres is not reachable. |
-| `rome-via-api` | `tests/*_db.rs` | Optional. Run when `HERCULES_TEST_DATABASE_URL` is set; otherwise they print `SKIP` and pass. `audit_events_db.rs` also honors `ROME_AUDIT_TEST_PG_ADMIN_URL`. |
-| `rome-via-enrich` | `tests/*_db.rs` | Optional, gated on `HERCULES_TEST_DATABASE_URL`. |
+| `rome-via-api` | `tests/*_db.rs` | Optional. Run when `HERCULES_TEST_DATABASE_URL` is set, or (tests that create their own database) when the admin URL in `ROME_AUDIT_TEST_PG_ADMIN_URL` answers; otherwise they print `SKIP` and pass. Under GitHub Actions a missing database fails them. |
+| `rome-via-enrich` | `tests/*_db.rs` | Optional, as for `rome-via-api`. |
 | `rome-via-sync` | DB tests in `src/sync.rs` | Optional, gated on `VIA_SYNC_TEST_DATABASE_URL`. |
 
-A throwaway Postgres for the full suite:
+A throwaway Postgres for the full suite. It asks for no password, so it listens on this
+host only:
 
 ```sh
-docker run -d --name rome-test-pg -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:16
-export HERCULES_TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres
-export VIA_SYNC_TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres
-cargo test --workspace
+docker run -d --name rome-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:16
+export HERCULES_TEST_DATABASE_URL=postgres://postgres@localhost:55432/postgres
+export VIA_SYNC_TEST_DATABASE_URL=postgres://postgres@localhost:55432/postgres
+export ROME_AUDIT_TEST_PG_ADMIN_URL=postgres://postgres@localhost:55432/postgres
+cargo test --features ci --workspace --exclude rome-audit -- --test-threads=1
+cargo test -p rome-audit -- --test-threads=1
 ```
+
+Run the database suites single-threaded on a freshly created database: the suites that share
+`HERCULES_TEST_DATABASE_URL` write the same rows, so a parallel run fails.
 
 Point these variables only at a disposable database; the tests create and drop schemas and
 databases. To run without Postgres, exclude rome-audit:
 `cargo test --workspace --exclude rome-audit`.
+
+A few `rome-via-api` cache tests also need Redis (`ROME_TEST_REDIS_URL`) and skip without it.
 
 End-to-end tests (EVM, opcode, state-comparison and Uniswap suites) run against built
 Docker images and live in a separate test repository. See
@@ -267,9 +279,10 @@ Docker images and live in a separate test repository. See
 
 The image builds seven binaries: `proxy`, `cli`, `hercules`, `rome-via-api`,
 `rome-via-sync`, `rome-via-enrich` and `rome-audit` (`cardo-service` is not in the image).
-It also contains the Solana CLI, `diesel` with the Hercules database migrations
-(`/opt/migrations`), and the helper scripts `apply_migrations`,
-`cli.sh` and `cli-deploy.sh`. The runtime user is the unprivileged `rome`.
+It also contains the Solana CLI (from the Anza release the on-chain program is built
+with), `diesel` with the Hercules database migrations (`/opt/migrations`), and the helper
+scripts `apply_migrations`, `cli.sh` and `cli-deploy.sh`. The runtime user is the
+unprivileged `rome`. The image is `linux/amd64` only.
 
 ### Build
 
@@ -279,13 +292,21 @@ The build context is the **parent folder** that contains the sibling checkouts l
 
 ```sh
 cd parent/
-DOCKER_BUILDKIT=1 docker build \
+DOCKER_BUILDKIT=1 docker build --platform linux/amd64 \
   -f rome-apps/docker/Dockerfile \
   --build-arg FEATURE=ci \
   -t rome-apps:local .
 ```
 
-Pre-built images are published as `romeprotocol/rome-apps:<tag>` on Docker Hub.
+Each release tag `v*` publishes two images, one per network build:
+`ghcr.io/rome-protocol/rome-apps:<version>-testnet` and `…:<version>-mainnet` (for example
+`v0.9.0-mainnet`; there is no tag without the suffix). The suffix is the build of the on-chain
+program the image goes with, not the name of a Solana cluster: `-testnet` for a program built
+with the `testnet` feature, as on Solana devnet, and `-mainnet` for Solana mainnet-beta. The image labels `rome.*.revision`
+name the four source commits, and
+`gh attestation verify oci://ghcr.io/rome-protocol/rome-apps:<version>-mainnet --repo rome-protocol/rome-apps`
+checks the build provenance. The sibling revisions that CI and releases build with are in
+[`docker/sibling-refs.conf`](docker/sibling-refs.conf).
 
 ### Run
 
@@ -348,6 +369,9 @@ environment variable.
 | rome-via-enrich | `ROME_VIA_ENRICH_CONFIG` or `-c` | TOML | below |
 | rome-audit | `ROME_AUDIT_CONFIG` or `-c` | TOML | below |
 | cardo-service | environment variables | — | below |
+
+The Rome Via services have further settings and feature switches, all off by default: see
+[`docs/VIA_SETTINGS.md`](docs/VIA_SETTINGS.md).
 
 ### rome-via-sync
 
@@ -540,7 +564,8 @@ rome-apps/
 ├── cardo-service/          # manifest catalog: REST + MCP
 ├── dammv1-pool-constructor/  # TypeScript: Meteora DAMM v1 devnet pool script
 ├── docker/                 # Dockerfile, entrypoint and helper scripts
-├── docs/                   # ARCHITECTURE.md, SOLANA_ORIGIN_TX_PARITY.md
+├── docs/                   # ARCHITECTURE.md, VIA_SETTINGS.md, run-a-chain/ (guide), ...
+├── examples/run-a-chain/   # starter kit: Docker Compose, config templates, check scripts
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── SECURITY.md

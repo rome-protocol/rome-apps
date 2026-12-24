@@ -30,8 +30,9 @@ use jsonrpsee::{
 };
 use once_cell::sync::Lazy;
 use prometheus::{
-    register_histogram_vec, register_int_counter_vec, register_int_gauge_vec, Encoder, HistogramVec,
-    IntCounterVec, IntGaugeVec, TextEncoder,
+    register_histogram_vec, register_int_counter, register_int_counter_vec, register_int_gauge,
+    register_int_gauge_vec, Encoder, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, TextEncoder,
 };
 use tokio::task::JoinHandle;
 
@@ -70,6 +71,104 @@ static RPC_IN_FLIGHT: Lazy<IntGaugeVec> = Lazy::new(|| {
     )
     .expect("register rome_proxy_rpc_in_flight")
 });
+
+static GUARD_REFUSALS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "rome_proxy_guard_refusals_total",
+        "Submissions refused before any Solana tx was sent by the failed-on-chain guards, by reason.",
+        &["reason"]
+    )
+    .expect("register rome_proxy_guard_refusals_total")
+});
+
+static HISTORICAL_STATE_REFUSALS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "rome_proxy_historical_state_refusals_total",
+        "State reads refused because they named a block older than the historical-state window, by method.",
+        &["method"]
+    )
+    .expect("register rome_proxy_historical_state_refusals_total")
+});
+
+static ONCHAIN_FAILURES_RECORDED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "rome_proxy_onchain_failures_recorded_total",
+        "On-chain execution failures recorded by the failed-on-chain guards, by route.",
+        &["route"]
+    )
+    .expect("register rome_proxy_onchain_failures_recorded_total")
+});
+
+static BATCHER_PACKERS_LIVE: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "rome_proxy_batcher_packers_live",
+        "Batcher packer lanes currently running. Should equal batching.pack_concurrency; a lower value means lanes exited."
+    )
+    .expect("register rome_proxy_batcher_packers_live")
+});
+
+static BATCHER_PACKER_PANICS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(
+        "rome_proxy_batcher_packer_panics_total",
+        "Panics caught while a packer lane submitted a group; the group's callers got an error and the lane kept running."
+    )
+    .expect("register rome_proxy_batcher_packer_panics_total")
+});
+
+static BATCHER_DROPPED_REQUESTS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(
+        "rome_proxy_batcher_dropped_requests_total",
+        "Requests answered 'batcher dropped the request' (the packer released the reply without answering)."
+    )
+    .expect("register rome_proxy_batcher_dropped_requests_total")
+});
+
+/// A packer lane started.
+pub fn batcher_packer_started() {
+    BATCHER_PACKERS_LIVE.inc();
+}
+
+/// A packer lane exited.
+pub fn batcher_packer_stopped() {
+    BATCHER_PACKERS_LIVE.dec();
+}
+
+/// Live packer lanes.
+#[cfg(test)]
+pub fn batcher_packers_live() -> i64 {
+    BATCHER_PACKERS_LIVE.get()
+}
+
+/// Count one panic caught in a packer lane.
+pub fn count_batcher_packer_panic() {
+    BATCHER_PACKER_PANICS_TOTAL.inc();
+}
+
+/// Packer panics caught so far.
+#[cfg(test)]
+pub fn batcher_packer_panics() -> u64 {
+    BATCHER_PACKER_PANICS_TOTAL.get()
+}
+
+/// Count one request answered 'batcher dropped the request'.
+pub fn count_batcher_dropped_request() {
+    BATCHER_DROPPED_REQUESTS_TOTAL.inc();
+}
+
+/// Count one refusal (`reason` is a closed set: failed_payload_resubmit | payload_in_flight | sender_cooldown).
+pub fn count_guard_refusal(reason: &str) {
+    GUARD_REFUSALS_TOTAL.with_label_values(&[reason]).inc();
+}
+
+/// Count one historical-state refusal (`method` is one of the five state-read RPC method names).
+pub fn count_historical_state_refusal(method: &str) {
+    HISTORICAL_STATE_REFUSALS_TOTAL.with_label_values(&[method]).inc();
+}
+
+/// Count one recorded on-chain failure (`route` is a closed set of RPC method names).
+pub fn count_onchain_failure_recorded(route: &str) {
+    ONCHAIN_FAILURES_RECORDED_TOTAL.with_label_values(&[route]).inc();
+}
 
 /// jsonrpsee RPC middleware that records per-method RED metrics.
 #[derive(Clone)]
@@ -151,6 +250,12 @@ pub fn spawn_metrics_server(addr: SocketAddr) -> JoinHandle<anyhow::Result<()>> 
     Lazy::force(&RPC_REQUESTS_TOTAL);
     Lazy::force(&RPC_DURATION_SECONDS);
     Lazy::force(&RPC_IN_FLIGHT);
+    Lazy::force(&GUARD_REFUSALS_TOTAL);
+    Lazy::force(&HISTORICAL_STATE_REFUSALS_TOTAL);
+    Lazy::force(&ONCHAIN_FAILURES_RECORDED_TOTAL);
+    Lazy::force(&BATCHER_PACKERS_LIVE);
+    Lazy::force(&BATCHER_PACKER_PANICS_TOTAL);
+    Lazy::force(&BATCHER_DROPPED_REQUESTS_TOTAL);
 
     tokio::spawn(async move {
         let app = Router::new()

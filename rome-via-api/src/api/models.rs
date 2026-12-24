@@ -204,6 +204,12 @@ pub struct Tx {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_label_detail: Option<String>,
 
+    /// Name of the Arena app that linked the `to` contract (deployer-signed), from
+    /// `rome_via.contract_labels.app_name`. Present only with `[features] arena_app_names`
+    /// on and an app name stored for `to`; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_app_name: Option<String>,
+
     /// Decoded ERC-20 token movements ("value moved") for this tx, one per
     /// `Transfer` log, ordered by `log_index`. Sourced from
     /// `rome_via.token_transfers` joined to `rome_via.token_metadata` for
@@ -240,6 +246,15 @@ pub struct Tx {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpi_instruction: Option<String>,
 
+    /// What happened inside the CPI: the inner-call tree and the token movements
+    /// of the settling Solana tx, from `cross_chain_correlations.cpi_detail` with
+    /// token symbols joined from `token_metadata`. Detail endpoint only, and
+    /// present only with `[features] cpi_detail_enabled` on AND data stored for
+    /// this tx (txs indexed before the switch have none); otherwise the key is
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpi_detail: Option<CpiDetail>,
+
     /// Contract address created by this tx, when it is a deployment (`to`
     /// absent). Never stored — derived on read from `from` + `nonce` via the
     /// standard CREATE formula, so it is retroactively correct for every
@@ -257,6 +272,17 @@ pub struct Tx {
     /// `tx_result.exit_reason.reason` via [`rome_via_classify::revert_reason`]. Detail-endpoint only.
     #[serde(rename = "revertReason", skip_serializing_if = "Option::is_none")]
     pub revert_reason: Option<String>,
+
+    /// The sender's nonce for this tx, from `evm_tx.nonce`. Detail endpoint only, and present
+    /// only with `[features] tx_nonce_position` on and a nonce stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<i64>,
+
+    /// Position of the tx in its block, counted from 0 (Ethereum `transactionIndex`), from
+    /// `eth_block_txs.tx_idx`. Detail endpoint only, and present only with
+    /// `[features] tx_nonce_position` on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_index: Option<i32>,
 }
 
 /// A single decoded ERC-20 token movement on a transaction.
@@ -289,6 +315,69 @@ pub struct DecodedTransfer {
     /// Null when `decimals` is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount_display: Option<String>,
+}
+
+/// Inner-call tree and token movements of the Solana tx that settled a CPI tx.
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CpiDetail {
+    /// Shape version of the stored detail (currently 1).
+    pub version: u32,
+    /// Base58 signature of the Solana tx the detail was read from.
+    pub sol_signature: String,
+    /// The depth-1 Solana instruction that holds the CPI target and everything it
+    /// called, in invocation order. Nest by `depth` (1 = the Rome program's own
+    /// instruction).
+    pub calls: Vec<CpiCall>,
+    /// Net change of every SPL token account whose balance moved in that tx.
+    pub token_movements: Vec<CpiTokenMovement>,
+    /// True when the call list or the movement list was cut at its cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One call in the inner-call tree.
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CpiCall {
+    /// Solana CPI depth (1 = top-level instruction of the settling tx).
+    pub depth: u32,
+    /// Base58 program id.
+    pub program: String,
+    /// Registry program name (or SPL-Token / Token-2022 / ATA / System for the
+    /// standard programs). Absent when the program is not named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Instruction name (the program's `Instruction:` log line, or the decoded
+    /// SPL Token / System / ATA instruction). Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+}
+
+/// Net balance change of one SPL token account over the settling Solana tx.
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CpiTokenMovement {
+    /// Base58 token account address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_account: Option<String>,
+    /// Base58 owner of the token account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Base58 SPL mint.
+    pub mint: String,
+    /// Token symbol from `token_metadata` (by mint). Absent for a mint with no
+    /// Rome wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Mint decimals, from the Solana tx.
+    pub decimals: u8,
+    /// Signed change in base units, as a decimal string (e.g. "-11067064").
+    pub delta: String,
+    /// `delta` shifted by `decimals`, as a decimal string (e.g. "-11.067064").
+    /// Computed on read, not stored.
+    #[serde(default)]
+    pub delta_display: String,
 }
 
 /// A single EVM event log.
@@ -661,14 +750,25 @@ pub struct GateEvent {
     pub timestamp: Option<String>,
 }
 
+/// The minimal proxy facts of an address detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressProxy {
+    /// The proxy standard: `eip1167`.
+    pub kind: String,
+    /// The implementation address (0x, lowercase).
+    pub implementation: String,
+}
+
 /// Address detail for the address detail page.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AddressDetail {
     /// The EVM address (0x-prefixed hex).
     pub address: String,
-    /// ETH balance in Wei (string-encoded bigint, via eth_getBalance).
-    pub balance: String,
+    /// ETH balance in Wei (string-encoded bigint, via eth_getBalance). `null` when the read
+    /// failed and `balance_unavailable_null` is on; otherwise a failed read is "0".
+    pub balance: Option<String>,
     /// Total transaction count (from address_stats).
     pub tx_count: i64,
     /// Whether this address is a smart contract.
@@ -702,16 +802,36 @@ pub struct AddressDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_detail: Option<String>,
 
-    /// Deployer address (0x) for a directly-deployed contract, from the
-    /// creation tx's `from` (contract_creation worker). Null for EOAs,
-    /// factory-deployed contracts, and not-yet-backfilled rows.
+    /// Name of the Arena app that linked this contract (deployer-signed). Present only
+    /// with `[features] arena_app_names` on and a name stored; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+
+    /// Implementation address of an EIP-1967 proxy (0x, lowercase). Present only with
+    /// `[features] proxy_name_resolution` on and a proxy read by rome-via-enrich.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_impl: Option<String>,
+
+    /// Set when the address is an EIP-1167 minimal proxy (exactly the 45-byte clone code).
+    /// Present only with `[features] minimal_proxy_detect` on. Separate from `proxyImpl`, which
+    /// is the EIP-1967 implementation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<AddressProxy>,
+
+    /// Creator (0x): the deployer of a direct deploy (`contract_creation`), or the factory that
+    /// made the contract (`factory_creations`). Absent for EOAs, contracts created inside another
+    /// contract's constructor, and rows not read yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creator: Option<String>,
 
-    /// Creation transaction hash (0x) for a directly-deployed contract. Null in
-    /// the same cases as `creator`.
+    /// Creation transaction hash (0x). Absent in the same cases as `creator`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_tx: Option<String>,
+
+    /// Block time of the creation tx (`YYYY-MM-DDTHH:MM:SSZ`). Present only with
+    /// `[features] creation_details` on and a creation tx whose block is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
 
     /// Server-classified address kind (`burn` | `precompile_rome` |
     /// `precompile_eth` | `token` | `contract` | `sol_account` | `eoa`).
@@ -1079,14 +1199,18 @@ mod tests {
             solana_signer: Some("9wJGxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".to_string()),
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1127,18 +1251,115 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(json.contains("\"origination\":\"ecdsa\""));
         assert!(!json.contains("solanaSigner"), "solanaSigner should be omitted when None");
+    }
+
+    fn bare_tx(cpi_detail: Option<CpiDetail>) -> Tx {
+        Tx {
+            hash: "0xabc".to_string(),
+            status: TxStatus::Success,
+            tx_type: TxType::Rhea,
+            method: "open(bytes32,uint64)".to_string(),
+            from: "0x1111".to_string(),
+            to: None,
+            value: "0".to_string(),
+            gas_used: None,
+            gas_price: None,
+            gas_recipient: None,
+            priority_fee: None,
+            base: None,
+            gas_limit: None,
+            tx_type_byte: None,
+            timestamp: None,
+            block_number: None,
+            hook_executions: vec![],
+            logs: vec![],
+            logs_count: None,
+            action_tags: vec![],
+            solana_legs: vec![],
+            origination: "ecdsa".to_string(),
+            solana_signer: None,
+            to_label: None,
+            to_label_detail: None,
+            to_app_name: None,
+            transfers: vec![],
+            solana_settlement_sig: None,
+            cpi_program: None,
+            cpi_program_label: None,
+            cpi_instruction: None,
+            cpi_detail,
+            contract_address: None,
+            input_len: None,
+            revert_reason: None,
+            nonce: None,
+            tx_index: None,
+        }
+    }
+
+    #[test]
+    fn tx_cpi_detail_key_is_absent_when_none_and_camel_case_when_present() {
+        let absent = serde_json::to_value(bare_tx(None)).unwrap();
+        assert!(absent.get("cpiDetail").is_none(), "no key when there is no detail");
+
+        let detail = CpiDetail {
+            version: 1,
+            sol_signature: "sig".to_string(),
+            calls: vec![
+                CpiCall { depth: 1, program: "Rome".into(), label: None, instruction: None },
+                CpiCall {
+                    depth: 2,
+                    program: "KLend".into(),
+                    label: Some("kaminoLend".into()),
+                    instruction: Some("DepositReserveLiquidity".into()),
+                },
+            ],
+            token_movements: vec![CpiTokenMovement {
+                token_account: Some("acct".into()),
+                owner: Some("owner".into()),
+                mint: "EPjF".into(),
+                symbol: Some("USDC".into()),
+                decimals: 6,
+                delta: "-11067064".into(),
+                delta_display: "-11.067064".into(),
+            }],
+            truncated: false,
+        };
+        let present = serde_json::to_value(bare_tx(Some(detail.clone()))).unwrap();
+        assert_eq!(
+            present["cpiDetail"],
+            serde_json::json!({
+                "version": 1,
+                "solSignature": "sig",
+                "calls": [
+                    {"depth": 1, "program": "Rome"},
+                    {"depth": 2, "program": "KLend", "label": "kaminoLend",
+                     "instruction": "DepositReserveLiquidity"}
+                ],
+                "tokenMovements": [{
+                    "tokenAccount": "acct", "owner": "owner", "mint": "EPjF", "symbol": "USDC",
+                    "decimals": 6, "delta": "-11067064", "deltaDisplay": "-11.067064"
+                }]
+            })
+        );
+        // Every other key a reader already uses is unchanged by the new field.
+        let mut without = present.clone();
+        without.as_object_mut().unwrap().remove("cpiDetail");
+        assert_eq!(without, absent);
     }
 
     #[test]
@@ -1171,14 +1392,18 @@ mod tests {
             solana_signer: None,
             to_label: Some("Compound".to_string()),
             to_label_detail: Some("cwUSDC-9".to_string()),
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1221,6 +1446,7 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![DecodedTransfer {
                 token_address: "0x9a8b4cb7".to_string(),
                 symbol: Some("wUSDC".to_string()),
@@ -1234,9 +1460,12 @@ mod tests {
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1294,14 +1523,18 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1371,14 +1604,18 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1537,10 +1774,37 @@ mod tests {
     // `label` / `labelDetail` as camelCase keys; an unlabelled address omits
     // both entirely. Mirrors the `Tx::to_label` serde contract.
     #[test]
+    fn address_detail_created_is_omitted_when_none_and_camel_case_when_set() {
+        let mut d = AddressDetail {
+            address: "0x771d2f0e9c2a1d05c5e9c2a1d05c5e9c2a1d05c5".to_string(),
+            balance: None,
+            tx_count: 0,
+            is_contract: true,
+            code_hash: None,
+            first_seen: None,
+            last_seen: None,
+            controlled_by_solana: false,
+            solana_pubkey: None,
+            label: None,
+            label_detail: None,
+            creator: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
+            creation_tx: None,
+            created: None,
+            kind: crate::api::address_kind::AddressKind::Contract,
+        };
+        assert!(!serde_json::to_string(&d).unwrap().contains("created"));
+        d.created = Some("2026-12-13T01:02:03Z".to_string());
+        assert!(serde_json::to_string(&d).unwrap().contains("\"created\":\"2026-12-13T01:02:03Z\""));
+    }
+
+    #[test]
     fn address_detail_label_serializes_camel_case() {
         let d = AddressDetail {
             address: "0x771d2f0e9c2a1d05c5e9c2a1d05c5e9c2a1d05c5".to_string(),
-            balance: "0".to_string(),
+            balance: Some("0".to_string()),
             tx_count: 42,
             is_contract: true,
             code_hash: None,
@@ -1551,7 +1815,11 @@ mod tests {
             label: Some("Compound".to_string()),
             label_detail: Some("cWETHv3".to_string()),
             creator: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
             creation_tx: None,
+            created: None,
             kind: crate::api::address_kind::AddressKind::Contract,
         };
         let json = serde_json::to_string(&d).unwrap();
@@ -1570,11 +1838,75 @@ mod tests {
     }
 
     #[test]
+    fn address_detail_names_serialize_camel_case_and_are_omitted_when_none() {
+        let mut d = AddressDetail {
+            address: "0x6861f568a7974860b6c90e76d16656e6fbbb8f14".to_string(),
+            balance: Some("0".to_string()),
+            tx_count: 40,
+            is_contract: true,
+            code_hash: None,
+            first_seen: None,
+            last_seen: None,
+            controlled_by_solana: false,
+            solana_pubkey: None,
+            label: Some("LenderV2 (proxy)".to_string()),
+            label_detail: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
+            creator: None,
+            creation_tx: None,
+            created: None,
+            kind: crate::api::address_kind::AddressKind::Contract,
+        };
+        let json = serde_json::to_value(&d).unwrap();
+        assert!(json.get("appName").is_none() && json.get("proxyImpl").is_none(), "{json}");
+        d.app_name = Some("Lender".to_string());
+        d.proxy_impl = Some("0x56cc14735053405d202b8f9b2ff321cdd4119e14".to_string());
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["appName"], "Lender");
+        assert_eq!(json["proxyImpl"], "0x56cc14735053405d202b8f9b2ff321cdd4119e14");
+    }
+
+    #[test]
+    fn address_detail_proxy_is_absent_until_set_and_camel_case() {
+        let mut d = AddressDetail {
+            address: "0xbf48000000000000000000000000000000006774".to_string(),
+            balance: Some("0".to_string()),
+            tx_count: 0,
+            is_contract: true,
+            code_hash: None,
+            first_seen: None,
+            last_seen: None,
+            controlled_by_solana: false,
+            solana_pubkey: None,
+            label: None,
+            label_detail: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
+            creator: None,
+            creation_tx: None,
+            created: None,
+            kind: crate::api::address_kind::AddressKind::Contract,
+        };
+        assert!(serde_json::to_value(&d).unwrap().get("proxy").is_none());
+        d.proxy = Some(AddressProxy {
+            kind: "eip1167".to_string(),
+            implementation: "0x0b97657ddb31c6e0bc21d826e85a8b7663ef5585".to_string(),
+        });
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["proxy"]["kind"], "eip1167");
+        assert_eq!(json["proxy"]["implementation"], "0x0b97657ddb31c6e0bc21d826e85a8b7663ef5585");
+        assert!(json.get("proxyImpl").is_none(), "proxyImpl stays the EIP-1967 field");
+    }
+
+    #[test]
     fn address_detail_without_label_omits_keys() {
         // A plain EOA (no contract_labels row) must omit both keys entirely.
         let d = AddressDetail {
             address: "0xdeadbeef00000000000000000000000000000000".to_string(),
-            balance: "0".to_string(),
+            balance: Some("0".to_string()),
             tx_count: 1,
             is_contract: false,
             code_hash: None,
@@ -1585,7 +1917,11 @@ mod tests {
             label: None,
             label_detail: None,
             creator: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
             creation_tx: None,
+            created: None,
             kind: crate::api::address_kind::AddressKind::Eoa,
         };
         let json = serde_json::to_string(&d).unwrap();
@@ -1597,6 +1933,34 @@ mod tests {
             !json.contains("labelDetail"),
             "labelDetail should be omitted when None, got: {json}"
         );
+    }
+
+    #[test]
+    fn address_detail_balance_is_a_string_or_a_present_null() {
+        let mut d = AddressDetail {
+            address: "0xdeadbeef00000000000000000000000000000000".to_string(),
+            balance: Some("0".to_string()),
+            tx_count: 1,
+            is_contract: false,
+            code_hash: None,
+            first_seen: None,
+            last_seen: None,
+            controlled_by_solana: false,
+            solana_pubkey: None,
+            label: None,
+            label_detail: None,
+            creator: None,
+            app_name: None,
+            proxy_impl: None,
+            proxy: None,
+            creation_tx: None,
+            created: None,
+            kind: crate::api::address_kind::AddressKind::Eoa,
+        };
+        assert_eq!(serde_json::to_value(&d).unwrap()["balance"], "0");
+        d.balance = None;
+        let json = serde_json::to_value(&d).unwrap();
+        assert!(json.get("balance").is_some_and(|v| v.is_null()), "key present as null: {json}");
     }
 
     // ── C3: token `kind` is nullable ────────────────────────────────────────
@@ -1703,6 +2067,7 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: Some(
                 "5j7s8K9wELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf3xZ".to_string(),
@@ -1710,9 +2075,12 @@ mod tests {
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -1749,14 +2117,18 @@ mod tests {
             solana_signer: None,
             to_label: None,
             to_label_detail: None,
+            to_app_name: None,
             transfers: vec![],
             solana_settlement_sig: None,
             cpi_program: None,
             cpi_program_label: None,
             cpi_instruction: None,
+            cpi_detail: None,
             contract_address: None,
             input_len: None,
             revert_reason: None,
+            nonce: None,
+            tx_index: None,
         };
         let json = serde_json::to_string(&tx).unwrap();
         assert!(
@@ -2062,4 +2434,639 @@ mod tests {
             "decimals=None should be omitted, got: {json}"
         );
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Redesign: EVM blocks, activity, apps (each endpoint sits behind a switch)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One block of `GET /api/v1/blocks/evm`: a block that carries at least one EVM tx.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EvmBlock {
+    pub number: i64,
+    pub slot: i64,
+    pub tx_count: i64,
+    /// Gas used, a decimal string.
+    pub gas_used: String,
+    /// Block time, ISO-8601 UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    /// Slots between this block and the next older EVM block; `null` when none is older.
+    pub gap_below: Option<i64>,
+}
+
+/// `GET /api/v1/blocks/evm`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EvmBlocksPage {
+    pub items: Vec<EvmBlock>,
+    /// First page only: slots between the chain head and the newest EVM block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_gap: Option<i64>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// One minute of the activity sparkline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SparkPoint {
+    /// Unix time of the start of the minute.
+    pub t: i64,
+    pub txs: i64,
+}
+
+/// `GET /api/v1/stats/activity`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityStats {
+    pub txs_24h: i64,
+    pub app_txs_24h: i64,
+    pub evm_blocks_24h: i64,
+    pub tps_1h: f64,
+    pub app_tps_1h: f64,
+    /// Record sustained tx/s (rank 1 of `throughput_peak_windows`); absent before one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_at: Option<String>,
+    /// 30 one-minute buckets, oldest first, ending with the last complete minute.
+    pub sparkline: Vec<SparkPoint>,
+    /// Start of the newest minute the rollup holds, ISO-8601 UTC.
+    pub as_of: String,
+    /// Seconds between the end of that minute and the lag reference (0 when it is the current
+    /// minute). The reference is the clock, or with `activity_stale_guard` on the sync watermark
+    /// (the clock when none), so an idle chain does not report a growing lag.
+    pub rollup_lag_secs: i64,
+}
+
+/// One tab of `GET /api/v1/apps`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppTab {
+    pub key: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// `GET /api/v1/apps`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppsResponse {
+    pub apps: Vec<AppTab>,
+}
+
+/// One Rome DEX pool of `GET /api/v1/apps/pools`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RomeDexPool {
+    pub pair: String,
+    pub tier: String,
+    /// `cp` (constant product) or `clmm` (concentrated).
+    pub kind: String,
+    pub tvl_usd: Option<f64>,
+    /// True when the TVL is a lower bound (a token of the pool has no price).
+    pub tvl_partial: bool,
+    pub vol24h_usd: Option<f64>,
+    pub vol7d_usd: Option<f64>,
+    pub pool_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RomeDexTotals {
+    pub tvl_usd: Option<f64>,
+    pub tvl_partial: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RomeDexSnapshot {
+    /// When the snapshot was fetched, ISO-8601 UTC.
+    pub fetched_at: String,
+    pub totals: RomeDexTotals,
+    pub pools: Vec<RomeDexPool>,
+}
+
+/// One Aave market. `supplied` and `borrowed` are token amounts; the APYs are fractions
+/// (0.0123 is 1.23 %).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AaveMarket {
+    pub asset: String,
+    pub supplied: Option<f64>,
+    pub borrowed: Option<f64>,
+    pub supply_apy: Option<f64>,
+    pub borrow_apy: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AaveTotals {
+    pub tvl_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AaveSnapshot {
+    pub fetched_at: String,
+    pub totals: AaveTotals,
+    pub markets: Vec<AaveMarket>,
+}
+
+/// `GET /api/v1/apps/pools`: each source is `null` until its first successful fetch, and for a
+/// source that is not configured.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolsResponse {
+    pub rome_dex: Option<RomeDexSnapshot>,
+    /// Aave v3.
+    pub aave: Option<AaveSnapshot>,
+    /// Aave v4.
+    pub aave_v4: Option<AaveSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BridgeAmount {
+    pub count: i64,
+    /// Raw integer amount; absent for the "Other tokens" group, whose tokens have no common unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeHeld {
+    /// Raw integer amount.
+    pub amount: String,
+    /// `held` (balance of the bridge) or `wrapped` (supply of the wrapped token).
+    pub kind: String,
+    pub read_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeAsset {
+    /// The Rome token; absent for the "Other tokens" group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<i32>,
+    pub out: BridgeAmount,
+    #[serde(rename = "in")]
+    pub in_: BridgeAmount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<BridgeHeld>,
+    /// Whether the asset's books balance: what it holds on Rome, as of one slot, against its
+    /// transfers up to that slot. Only with the solgate_solana switch on, its replay caught up, and
+    /// when the comparison is exact for the asset (see `BridgeBalance`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BridgeBalance>,
+    /// The origin key of the asset (what its transfers are grouped by); `null` on the "Other
+    /// tokens" group. Only with `[features] solgate_solana` on and its replay caught up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Option<BridgeOrigin>>,
+    /// Where the asset started; `null` on the "Other tokens" group. Same gate as `origin`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<Option<BridgeEnd>>,
+}
+
+/// The balance of one asset. Amounts are raw integer strings in the asset's origin unit.
+/// `expected` is what its transfers say the asset holds (`out + rolledBack - in` for a Rome-origin
+/// token the bridge holds, `in - out - rolledBack` for a wrapped one), `held` what it holds, and
+/// `diff = held - expected` (signed). `state` is `balanced` at 0, else `off`. `asOfBlock` is the Rome
+/// block `held` was read at; only the transfers up to that point are counted. `rolledBack` is the
+/// sends a BackwardLET removed from the bridge's tree (still outflows here), present only when there
+/// are any.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeBalance {
+    pub expected: String,
+    pub held: String,
+    pub diff: String,
+    pub state: String,
+    pub as_of_block: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolled_back: Option<BridgeAmount>,
+}
+
+/// The origin key of an asset: the network and token its transfers carry.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeOrigin {
+    pub network_id: i64,
+    pub address: String,
+}
+
+/// One end of a movement. `solana`: a Solana wallet; `rome`: an EVM wallet on this Rome chain;
+/// `chain`: a connected chain (with `networkId` and `name`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeEnd {
+    pub end: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeChain {
+    pub network_id: i64,
+    pub name: String,
+    pub out: i64,
+    #[serde(rename = "in")]
+    pub in_: i64,
+    /// Of `out` / `in`, the transfers whose Rome side is a Solana wallet. Only with
+    /// `[features] solgate_solana` on and its replay caught up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana: Option<BridgeSolanaCount>,
+}
+
+/// Transfers whose Rome side is a Solana wallet, per direction.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct BridgeSolanaCount {
+    pub out: i64,
+    #[serde(rename = "in")]
+    pub in_: i64,
+}
+
+/// The home of an EVM-born asset: the network and the token (the zero address is the network's coin).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeMintHome {
+    pub network_id: i64,
+    pub address: String,
+    /// The network's name.
+    pub name: String,
+}
+
+/// When and how Solgate's contracts on Rome added an asset.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeMintAdded {
+    /// Block time of the event; absent when it is not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    pub tx_hash: String,
+    /// The emitter: the SPL Adapter Factory (EVM-born) or the Asset Book (Solana-born).
+    pub contract: String,
+    /// `SetUp` or `MintRecorded`.
+    pub event: String,
+}
+
+/// One Solana mint and its ERC-20 on Rome that Solgate carries today (`mints[]`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeMint {
+    /// The ERC-20 on Rome.
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<i32>,
+    /// The Solana mint, base58.
+    pub mint: Option<String>,
+    /// `evm` or `solana`.
+    pub born: String,
+    /// The home token of an EVM-born asset; `null` for a Solana-born one.
+    pub home: Option<BridgeMintHome>,
+    pub added: BridgeMintAdded,
+    /// Where the pair started: `solana`, or the chain `home.networkId`.
+    pub start: BridgeEnd,
+    /// The ends the asset reached, other than its start: Solana, Rome, then chains in the
+    /// `chains[]` order.
+    pub went_to: Vec<BridgeEnd>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeTransfer {
+    /// `out` or `in`.
+    pub direction: String,
+    /// Raw integer amount.
+    pub amount: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<i32>,
+    pub network_id: i64,
+    /// The Rome-side user; absent when the transfer cannot be tied to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rome_address: Option<String>,
+    pub tx_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_ts: Option<String>,
+    /// base58 pubkey of the Solana wallet when the Rome side is one. Only with
+    /// `[features] solgate_solana` on and its replay caught up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_wallet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BridgeSince {
+    pub block: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeTotals {
+    pub out: i64,
+    #[serde(rename = "in")]
+    pub in_: i64,
+    pub distinct_addresses: i64,
+    pub connected_chains: i64,
+}
+
+/// `GET /api/v1/apps/bridge`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStats {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub bridge: String,
+    pub network_id: i64,
+    pub since: BridgeSince,
+    pub totals: BridgeTotals,
+    pub assets: Vec<BridgeAsset>,
+    pub chains: Vec<BridgeChain>,
+    /// The latest 20 transfers.
+    pub recent: Vec<BridgeTransfer>,
+    /// Transfers whose Rome side is a Solana wallet. Only with `[features] solgate_solana` on and
+    /// its replay caught up (also `mints`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana: Option<BridgeSolanaCount>,
+    /// The Solana mints and ERC-20s Solgate carries today, newest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mints: Option<Vec<BridgeMint>>,
+    /// The issuer-path tokens found on chain. Only with `[features] solgate_pair_detail` on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer_tokens: Option<Vec<IssuerToken>>,
+}
+
+/// An issuer-path token (`issuerTokens[]`): a Rome contract that sends or receives bridge messages
+/// and holds a Solana mint's authority, or an escrow of it (born on Solana). One per mint.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuerToken {
+    pub controller: String,
+    pub symbol: String,
+    pub mint: String,
+    pub counterpart: IssuerCounterpart,
+    pub first_seen: IssuerFirstSeen,
+    /// `listed` or `not_listed` (in the Rome registry).
+    pub registry: String,
+    /// `evm` or `solana`.
+    pub born: String,
+    /// As [`PairDetail::tag`].
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuerCounterpart {
+    pub network_id: i64,
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuerFirstSeen {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    pub tx_hash: String,
+}
+
+/// `GET /api/v1/apps/bridge/pairs/{originNetwork}/{originAddress}` and
+/// `GET /api/v1/apps/bridge/issuer/{controller}`. Amounts are raw integer strings in `decimals`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairDetail {
+    /// `open` or `issuer`.
+    pub kind: String,
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub decimals: u32,
+    /// `evm` or `solana`.
+    pub born: String,
+    /// `open`, `issuer_controlled`, or `unknown` when an end's control was not read.
+    pub tag: String,
+    /// `listed` or `not_listed` (in the Rome registry).
+    pub registry: String,
+    pub origin: PairOrigin,
+    pub ends: Vec<PairEnd>,
+    pub made_bridgeable: PairMadeBridgeable,
+    pub control: Vec<PairControl>,
+    pub supply: PairSupply,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BridgeBalance>,
+    pub transfers_href: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairOrigin {
+    pub network_id: i64,
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairEnd {
+    /// `solana`, `rome` or `chain`.
+    pub end: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i64>,
+    pub name: String,
+    pub address: String,
+    /// `home`, `copy`, `rome_token`, `mint`, `controller` or `counterpart`.
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairMadeBridgeable {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    pub tx_hash: String,
+    /// `factory`, `asset_book` or `issuer_messages`.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairControl {
+    pub end: String,
+    pub name: String,
+    pub powers: Vec<PairPower>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairPower {
+    pub power: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// `bridge`, `none`, `issuer` or `unknown`.
+    pub holder_kind: String,
+    pub detected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairSupply {
+    pub rows: Vec<PairSupplyRow>,
+    /// What is on chains with no measure and in transit, computed; `null` when an input is missing
+    /// or old, or the result is negative.
+    pub bucket: Option<PairBucket>,
+    /// Set when the measured copies exceed the lock.
+    pub flag: Option<String>,
+    /// The home lock is pooled for every AggLayer chain.
+    pub pool_note: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairSupplyRow {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+    pub measured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairBucket {
+    pub amount: String,
+    pub inputs_as_of: String,
+}
+
+/// One row of `GET /api/v1/apps/bridge/transfers`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeListItem {
+    /// `out` or `in`.
+    pub direction: String,
+    pub network_id: i64,
+    pub network_name: String,
+    /// `solana` (the Rome side is a Solana wallet) or `evm`.
+    pub wallet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_wallet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rome_address: Option<String>,
+    pub origin: BridgeOrigin,
+    /// The Rome token (`token` in the answer); absent when the origin is not mapped.
+    #[serde(rename = "token", skip_serializing_if = "Option::is_none")]
+    pub erc20: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<i32>,
+    /// Raw integer amount.
+    pub amount: String,
+    pub tx_hash: String,
+    pub log_index: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_ts: Option<String>,
+}
+
+/// A route in the summary: direction, other network and wallet kind, with its count.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeListRoute {
+    pub direction: String,
+    pub network_id: i64,
+    pub network_name: String,
+    pub wallet: String,
+    pub count: i64,
+    /// Raw integer amount; set only when the filter fixes one asset (one unit), else `null`.
+    pub amount: Option<String>,
+}
+
+/// An asset in the summary.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeListAsset {
+    pub origin: BridgeOrigin,
+    #[serde(rename = "token", skip_serializing_if = "Option::is_none")]
+    pub erc20: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<i32>,
+    pub count: i64,
+    /// Raw integer amount; `null` for an origin the bridge never mapped.
+    pub amount: Option<String>,
+}
+
+/// The first page's summary of `GET /api/v1/apps/bridge/transfers`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeListSummary {
+    pub total: i64,
+    pub routes: Vec<BridgeListRoute>,
+    /// The 12 assets with the most transfers.
+    pub assets: Vec<BridgeListAsset>,
+    /// How many more assets there are beyond `assets`.
+    pub assets_more: i64,
+}
+
+/// `GET /api/v1/apps/bridge/transfers`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeTransferPage {
+    pub items: Vec<BridgeListItem>,
+    pub next_cursor: Option<String>,
+    /// First page only (no `cursor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<BridgeListSummary>,
+}
+
+/// One row of `GET /api/v1/apps/bridge/addresses`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeAddressItem {
+    pub rome_address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_wallet: Option<String>,
+    pub out: i64,
+    #[serde(rename = "in")]
+    pub in_: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_ts: Option<String>,
+    pub last_tx: String,
+}
+
+/// `GET /api/v1/apps/bridge/addresses`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeAddressPage {
+    pub items: Vec<BridgeAddressItem>,
+    pub next_cursor: Option<String>,
+    /// First page only: the distinct Rome addresses (the Bridge tile's number).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
 }

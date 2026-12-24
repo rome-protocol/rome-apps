@@ -16,6 +16,7 @@ name = "rome-via-sync"
 path = "src/main.rs"
 
 [dependencies]
+rome-via-classify = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 dotenv = { workspace = true }

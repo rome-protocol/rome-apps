@@ -3994,6 +3994,7 @@ dependencies = [
  "rome-obs",
  "rome-sdk",
  "serde",
+ "serde_json",
  "solana-client",
  "solana-commitment-config",
  "solana-sdk",
@@ -7605,6 +7606,7 @@ dependencies = [
  "ethers",
  "futures-util",
  "kafka",
+ "prometheus",
  "rome-evm",
  "rome-obs",
  "rome-utils",
@@ -7691,6 +7693,7 @@ dependencies = [
 name = "rome-via-classify"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
@@ -7700,6 +7703,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
+ "base64 0.22.1",
+ "bs58",
  "chrono",
  "clap 4.6.6",
  "dotenv",
@@ -7712,6 +7717,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha3",
+ "solana-sdk",
  "sqlx",
  "thiserror 2.0.20",
  "tokio",
@@ -7738,6 +7744,7 @@ dependencies = [
  "rlp 0.5.2",
  "rome-obs",
  "rome-sdk",
+ "rome-via-classify",
  "serde",
  "serde_json",
  "serial_test",

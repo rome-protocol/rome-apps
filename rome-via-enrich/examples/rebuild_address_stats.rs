@@ -9,6 +9,13 @@
 //! cursor to MAX(slot_number) at rebuild time so the live worker only
 //! processes txs strictly after the snapshot (avoiding double-counting).
 //!
+//! Run it once per chain AFTER `[features] address_txs_join_by_slot` is on in rome-via-enrich:
+//! with the switch off the worker counts a hash that has results in N slots N x N times
+//! and a rebuild would be inflated again by what the worker adds next. Stop the worker first, or
+//! accept that rows it adds between the snapshot and the commit are counted twice. The rebuild
+//! counts one per distinct tx hash, so it is the reference value; the worker with the switch on
+//! adds one per `(hash, slot)` row going forward.
+//!
 //! Usage:
 //!   DATABASE_URL=postgres://... cargo run -p rome-via-enrich --example rebuild_address_stats -- --chain-id 121301
 

@@ -1,6 +1,7 @@
 use {
     super::{CallRequest, EthServer},
     crate::{
+        filters::{self, LogBound},
         proxy::{Filter, FilterState, Proxy},
         error::{ApiError, Result, LOGS_LIMIT_EXCEEDED_CODE},
     },
@@ -67,7 +68,286 @@ fn parse_log_filter(filter: &Value) -> (Vec<Address>, Vec<Option<Vec<H256>>>) {
     (addresses, topics)
 }
 
+/// `finalized` / `safe` block numbers resolved ahead of the synchronous
+/// `resolve_block` closures. Both `None` (the `finalized_safe_tags` setting off,
+/// or the tag not named) makes those tags count as `latest`, as before.
+#[derive(Default, Clone, Copy)]
+struct LogTags {
+    finalized: Option<u64>,
+    safe: Option<u64>,
+}
+
+/// Turn one `fromBlock` / `toBlock` value of a log filter into a block number.
+fn resolve_log_block(v: Option<&Value>, latest: u64, tags: LogTags) -> u64 {
+    match v.and_then(|v| v.as_str()) {
+        Some("latest") | Some("pending") | None => latest,
+        Some("earliest") => 0,
+        Some("finalized") => tags.finalized.unwrap_or(latest),
+        Some("safe") => tags.safe.unwrap_or(latest),
+        Some(s) if s.starts_with("0x") => {
+            u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(latest)
+        }
+        _ => latest,
+    }
+}
+
 impl Proxy {
+    /// With `finalized_safe_tags` on, resolve the `finalized` / `safe` tags the
+    /// filter names through the SDK. Off: no call, no change.
+    async fn resolve_log_tags(&self, filter: &Value) -> Result<LogTags> {
+        let mut tags = LogTags::default();
+        if !self.finalized_safe_tags {
+            return Ok(tags);
+        }
+        let names = |tag: &str| {
+            ["fromBlock", "toBlock"]
+                .iter()
+                .any(|k| filter.get(*k).and_then(|v| v.as_str()) == Some(tag))
+        };
+        if names("finalized") {
+            tags.finalized = self.resolve_tag(BlockNumber::Finalized).await?;
+        }
+        if names("safe") {
+            tags.safe = self.resolve_tag(BlockNumber::Safe).await?;
+        }
+        Ok(tags)
+    }
+
+    async fn resolve_tag(&self, tag: BlockNumber) -> Result<Option<u64>> {
+        Ok(self
+            .rome_evm_client
+            .resolve_block_number(BlockId::Number(tag))
+            .await
+            .map_err(ApiError::RomeEvmError)?
+            .map(|n| n.as_u64()))
+    }
+
+    /// `toBlock` of a polled log filter as a block number, at most `head`.
+    /// `finalized` / `safe` are resolved on every call and count as the head
+    /// when `finalized_safe_tags` is off, as in `eth_getLogs`.
+    async fn resolve_log_bound(&self, bound: LogBound, head: u64) -> Result<u64> {
+        let (mut finalized, mut safe) = (None, None);
+        if self.finalized_safe_tags {
+            match bound {
+                LogBound::Finalized => finalized = self.resolve_tag(BlockNumber::Finalized).await?,
+                LogBound::Safe => safe = self.resolve_tag(BlockNumber::Safe).await?,
+                LogBound::Head | LogBound::Number(_) => {}
+            }
+        }
+        Ok(filters::bound_number(bound, head, finalized, safe))
+    }
+
+    /// The head block number, as a plain read.
+    async fn current_head(&self) -> Result<u64> {
+        Ok(self
+            .rome_evm_client
+            .block_number()
+            .await
+            .map_err(ApiError::RomeEvmError)?
+            .as_u64())
+    }
+
+    /// One `get_logs` read. With a limiter slot, the read runs in its own task
+    /// that owns the slot, so the slot frees when the database work ends even if
+    /// the client has dropped the request. No slot (the setting off): the plain
+    /// inline call, as before.
+    async fn get_logs_held(
+        &self,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        from: U64,
+        to: U64,
+        addresses: Vec<Address>,
+        topics: Vec<Option<Vec<H256>>>,
+    ) -> Result<Vec<Log>> {
+        match permit {
+            None => self
+                .rome_evm_client
+                .get_logs(from, to, &addresses, &topics)
+                .await
+                .map_err(ApiError::RomeEvmError),
+            Some(permit) => {
+                let client = self.rome_evm_client.clone();
+                filters::hold_until_done(permit, async move {
+                    client
+                        .get_logs(from, to, &addresses, &topics)
+                        .await
+                        .map_err(ApiError::RomeEvmError)
+                })
+                .await
+            }
+        }
+    }
+
+    /// One log read for a polled filter or subscription (`strict_filters`):
+    /// takes a log-query slot first when `get_logs_max_concurrent` is set.
+    async fn limited_get_logs(
+        &self,
+        from: u64,
+        to: u64,
+        addresses: Vec<Address>,
+        topics: Vec<Option<Vec<H256>>>,
+    ) -> Result<Vec<Log>> {
+        let permit = filters::try_log_permit(self.get_logs_limiter.as_ref())?;
+        self.get_logs_held(permit, U64::from(from), U64::from(to), addresses, topics)
+            .await
+    }
+
+    /// The hash of block `n`; `None` when there is no block at that number.
+    async fn block_hash_at(&self, n: u64) -> Result<Option<H256>> {
+        let block_id = BlockId::Number(BlockNumber::Number(U64::from(n)));
+        let block = self
+            .rome_evm_client
+            .get_block(block_id, false)
+            .await
+            .map_err(ApiError::RomeEvmError)?;
+        Ok(block.and_then(|block| match block {
+            rome_sdk::rome_evm_client::indexer::BlockType::BlockWithHashes(b) => b.hash,
+            rome_sdk::rome_evm_client::indexer::BlockType::BlockWithTransactions(b) => b.hash,
+        }))
+    }
+
+    /// `eth_getFilterChanges` with `strict_filters` on.
+    async fn strict_filter_changes(&self, key: u64, id: &str) -> Result<Value> {
+        let (is_logs, is_blocks) = {
+            let mut map = self.filters.write().await;
+            let f = map
+                .get_mut(&key)
+                .ok_or_else(|| ApiError::custom(format!("filter not found: {id}")))?;
+            // Polling keeps the filter alive against the idle-TTL eviction.
+            f.last_touched = std::time::Instant::now();
+            (
+                matches!(f.state, FilterState::Logs { .. }),
+                matches!(f.state, FilterState::NewBlocks { .. }),
+            )
+        };
+        let this = self;
+        if is_blocks {
+            let hashes = filters::poll_block_filter(
+                &self.filters,
+                key,
+                id,
+                move || this.current_head(),
+                move |n| this.block_hash_at(n),
+            )
+            .await?;
+            return Ok(json!(hashes));
+        }
+        if !is_logs {
+            return Ok(json!([]));
+        }
+        let logs = filters::poll_log_filter(
+            &self.filters,
+            key,
+            id,
+            move || this.current_head(),
+            (
+                self.get_logs_max_block_range,
+                self.get_logs_max_block_range_with_address,
+            ),
+            move |bound, head| this.resolve_log_bound(bound, head),
+            move |from, to, addresses, topics| this.limited_get_logs(from, to, addresses, topics),
+        )
+        .await?;
+        Ok(json!(logs))
+    }
+
+    /// The `newHeads` / `logs` push loop with `strict_filters` on: the cursor
+    /// moves only over blocks and logs that were read and sent, a failed read is
+    /// retried from the same block on the next tick, and a range is read in
+    /// capped steps. A single block with too many logs ends the subscription
+    /// with an error notice (fixed text) instead of skipping it.
+    async fn strict_subscription_loop(
+        &self,
+        sink: jsonrpsee::SubscriptionSink,
+        is_logs: bool,
+        addresses: Vec<Address>,
+        topics: Vec<Option<Vec<H256>>>,
+    ) -> jsonrpsee::core::SubscriptionResult {
+        // Seed at the current head; never at 0 on a read error.
+        let mut last_block = loop {
+            match self.rome_evm_client.block_number().await {
+                Ok(b) => break b.as_u64(),
+                Err(_) => {
+                    tokio::select! {
+                        _ = sink.closed() => return Ok(()),
+                        _ = tokio::time::sleep(SUBSCRIPTION_POLL) => {}
+                    }
+                }
+            }
+        };
+        let cap = Proxy::effective_get_logs_cap(
+            self.get_logs_max_block_range,
+            self.get_logs_max_block_range_with_address,
+            !addresses.is_empty(),
+        );
+        let this = self;
+        loop {
+            tokio::select! {
+                _ = sink.closed() => return Ok(()),
+                _ = tokio::time::sleep(SUBSCRIPTION_POLL) => {}
+            }
+            let current = match self.rome_evm_client.block_number().await {
+                Ok(b) => b.as_u64(),
+                Err(_) => continue,
+            };
+            if current <= last_block {
+                continue;
+            }
+            if !is_logs {
+                let mut done = last_block;
+                for n in last_block + 1..=current {
+                    let block_id = BlockId::Number(BlockNumber::Number(U64::from(n)));
+                    match self.rome_evm_client.get_block(block_id, false).await {
+                        Ok(Some(block)) => {
+                            let v = normalize_block(
+                                serde_json::to_value(&block).unwrap_or(Value::Null),
+                            );
+                            if let Ok(msg) = SubscriptionMessage::from_json(&v) {
+                                if sink.send(msg).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            done = n;
+                        }
+                        // No block at this number (a skipped slot).
+                        Ok(None) => done = n,
+                        // Read failed: retry from this block on the next tick.
+                        Err(_) => break,
+                    }
+                }
+                last_block = done;
+                continue;
+            }
+            let (a, t) = (&addresses, &topics);
+            let read = filters::collect_logs(last_block + 1, current, cap, move |from, to| {
+                this.limited_get_logs(from, to, a.clone(), t.clone())
+            })
+            .await;
+            match read {
+                Ok((logs, upto)) => {
+                    for log in logs {
+                        if let Ok(msg) = SubscriptionMessage::from_json(&log) {
+                            if sink.send(msg).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    last_block = upto;
+                }
+                Err(e) if filters::is_logs_overflow(&e) => {
+                    tracing::warn!("logs subscription closed: one block holds too many logs: {e}");
+                    return Err("one block holds more logs than a query may return; subscription closed".into());
+                }
+                Err(e) if filters::is_limiter_refusal(&e) => {
+                    tracing::debug!("logs subscription waits for a free log-query slot");
+                }
+                Err(e) => {
+                    tracing::warn!("logs subscription read failed, retrying the same range: {e}");
+                }
+            }
+        }
+    }
+
     /// Parse a hex filter ID string ("0x1") into its u64 map key.
     fn parse_filter_id(id: &str) -> Option<u64> {
         u64::from_str_radix(id.trim_start_matches("0x"), 16).ok()
@@ -99,8 +379,16 @@ impl Proxy {
     /// Enforce the configured eth_getLogs block-span cap (no-op when the
     /// `get_logs_max_block_range` config is omitted). Violations surface as
     /// the standard -32005 "limit exceeded" so clients paginate.
-    fn check_get_logs_range(&self, from: U64, to: U64) -> Result<()> {
-        Proxy::validate_get_logs_range(self.get_logs_max_block_range, from.as_u64(), to.as_u64())
+    ///
+    /// A query that names an address is held to `get_logs_max_block_range_with_address`
+    /// when that is set; every other query keeps `get_logs_max_block_range`.
+    fn check_get_logs_range(&self, from: U64, to: U64, names_address: bool) -> Result<()> {
+        let cap = Proxy::effective_get_logs_cap(
+            self.get_logs_max_block_range,
+            self.get_logs_max_block_range_with_address,
+            names_address,
+        );
+        Proxy::validate_get_logs_range(cap, from.as_u64(), to.as_u64())
             .map_err(|msg| {
                 ApiError::ResponseFailed(ErrorObjectOwned::owned(
                     LOGS_LIMIT_EXCEEDED_CODE,
@@ -233,7 +521,8 @@ impl EthServer for Proxy {
     }
 
     #[tracing::instrument(name = "proxy::eth_get_balance", skip(self), fields(address = ?address))]
-    async fn eth_get_balance(&self, address: Address, _block: String) -> Result<U256> {
+    async fn eth_get_balance(&self, address: Address, block: String) -> Result<U256> {
+        self.check_historical_state("eth_getBalance", &block).await?;
         let result = self
             .rome_evm_client
             .get_balance(address)
@@ -290,7 +579,8 @@ impl EthServer for Proxy {
     }
 
     #[tracing::instrument(name = "proxy::eth_call", skip(self))]
-    async fn eth_call(&self, call: CallRequest, _block: String) -> Result<Bytes> {
+    async fn eth_call(&self, call: CallRequest, block: String) -> Result<Bytes> {
+        self.check_historical_state("eth_call", &block).await?;
         // rome-sdk's `call_blocking` became async when the EmulatorBackend
         // trait split landed. Its internal `spawn_blocking` already moves the
         // sync emulator work off the async worker, so bypassing the read
@@ -309,6 +599,7 @@ impl EthServer for Proxy {
 
     #[tracing::instrument(name = "proxy::eth_get_transaction_count", skip(self), fields(address = ?address))]
     async fn eth_get_transaction_count(&self, address: Address, block: String) -> Result<U64> {
+        self.check_historical_state("eth_getTransactionCount", &block).await?;
         // Always read the per-address nonce from on-chain `BalancePda.nonce`,
         // regardless of block tag. The historical-by-block_num path used to
         // route to the indexed `evm_tx` table, but that count diverges from
@@ -357,7 +648,8 @@ impl EthServer for Proxy {
     }
 
     #[tracing::instrument(name = "proxy::eth_get_code", skip(self), fields(address = ?address))]
-    async fn eth_get_code(&self, address: Address, _block: String) -> Result<Bytes> {
+    async fn eth_get_code(&self, address: Address, block: String) -> Result<Bytes> {
+        self.check_historical_state("eth_getCode", &block).await?;
         let result = self
             .rome_evm_client
             .get_code(address)
@@ -378,33 +670,70 @@ impl EthServer for Proxy {
         // Batching (default-off) takes precedence when wired: coalesce concurrent
         // submits via the Batcher (→ RomeEVMClient::send_pack). Absent `batching`
         // config ⇒ batcher.is_none() ⇒ the bundle/tower path below, unchanged.
-        let priority_fee_wei = decode_priority_fee_wei(&rlp);
-        let result = if Proxy::should_batch(self.batcher.as_ref()) {
-            // INVARIANT: should_batch is true iff batcher.is_some() — safe to unwrap.
-            self.batcher
-                .as_ref()
-                .expect("should_batch=true implies batcher.is_some()")
-                .submit(rlp)
-                .await
-                .map_err(|e| e.into())
-        } else if Proxy::should_auto_promote(self.bundler.as_ref(), priority_fee_wei) {
-            // INVARIANT: predicate returns true iff `bundler.is_some()` —
-            // safe to unwrap.
-            let bundler = self
-                .bundler
-                .as_ref()
-                .expect("should_auto_promote=true implies bundler.is_some()");
-            self.rome_evm_client
-                .send_transaction_via_bundle(rlp, &bundler.client, &bundler.config)
-                .await
-                .map_err(|e| e.into())
+        // Failed-on-chain guards (default-off): with both switches off nothing
+        // is decoded here and the path below is untouched.
+        let guard_target = if self.guards.enabled() {
+            crate::guards::evm_target(&rlp)
         } else {
-            self.rome_evm_client
-                .send_transaction(rlp)
-                .await
-                .map_err(|e| e.into())
+            None
         };
-
+        // Admitted: the payload stays "in flight" until the outcome is known.
+        let in_flight = match &guard_target {
+            Some(target) => self.guard_check(target)?,
+            None => None,
+        };
+        let priority_fee_wei = decode_priority_fee_wei(&rlp);
+        let this = self.clone();
+        let send = async move {
+            let result: Result<TxHash> = if Proxy::should_batch(this.batcher.as_ref()) {
+                // INVARIANT: should_batch is true iff batcher.is_some() — safe to unwrap.
+                this.batcher
+                    .as_ref()
+                    .expect("should_batch=true implies batcher.is_some()")
+                    .submit(rlp)
+                    .await
+                    .map_err(|e| e.into())
+            } else if Proxy::should_auto_promote(this.bundler.as_ref(), priority_fee_wei) {
+                // INVARIANT: predicate returns true iff `bundler.is_some()` —
+                // safe to unwrap.
+                let bundler = this
+                    .bundler
+                    .as_ref()
+                    .expect("should_auto_promote=true implies bundler.is_some()");
+                this.rome_evm_client
+                    .send_transaction_via_bundle(rlp, &bundler.client, &bundler.config)
+                    .await
+                    .map_err(|e| e.into())
+            } else {
+                this.rome_evm_client
+                    .send_transaction(rlp)
+                    .await
+                    .map_err(|e| e.into())
+            };
+            result
+        };
+        let result: Result<TxHash> = match guard_target {
+            // A guard is on: the send runs in its own task so a client that
+            // disconnects mid-request cannot skip recording the failure.
+            Some(target) => {
+                self.guards
+                    .guarded_send("eth_sendRawTransaction", target, in_flight, send)
+                    .await
+            }
+            // Both switches off: exactly the original path.
+            None => send.await,
+        };
+        // `send_waits_for_receipt_ms` (default-off, 0): after a successful send,
+        // hold the reply until the receipt is readable (or the budget ends).
+        // Off: no extra read, the hash is returned exactly as before.
+        if self.send_waits_for_receipt_ms > 0 {
+            if let Ok(hash) = &result {
+                crate::proxy::wait_for_receipt(self.send_waits_for_receipt_ms, hash, || {
+                    self.rome_evm_client.get_transaction_receipt(hash)
+                })
+                .await;
+            }
+        }
         tracing::info!("eth_send_raw_transaction: {:?}", result);
         result
     }
@@ -473,13 +802,14 @@ impl EthServer for Proxy {
         Ok(txpool_status_map())
     }
 
-    #[tracing::instrument(name = "proxy::eth_get_storage_at", skip(self, slot, _block), fields(address = ?address))]
+    #[tracing::instrument(name = "proxy::eth_get_storage_at", skip(self, slot, block), fields(address = ?address))]
     async fn eth_get_storage_at(
         &self,
         address: Address,
         slot: U256,
-        _block: String,
+        block: String,
     ) -> Result<String> {
+        self.check_historical_state("eth_getStorageAt", &block).await?;
         let value = self
             .rome_evm_client
             .eth_get_storage_at(address, slot)
@@ -547,6 +877,8 @@ impl EthServer for Proxy {
 
     #[tracing::instrument(name = "proxy::eth_get_logs", skip(self, filter))]
     async fn eth_get_logs(&self, filter: Value) -> Result<Vec<Log>> {
+        // `get_logs_max_concurrent`: a free slot, or -32005 at once. Off: no-op.
+        let permit = filters::try_log_permit(self.get_logs_limiter.as_ref())?;
         // Resolve "latest" to the current block number
         let latest = self
             .rome_evm_client
@@ -555,66 +887,17 @@ impl EthServer for Proxy {
             .map_err(ApiError::RomeEvmError)?
             .as_u64();
 
-        let resolve_block = |v: Option<&Value>| -> u64 {
-            match v.and_then(|v| v.as_str()) {
-                Some("latest") | Some("pending") | None => latest,
-                Some("earliest") => 0,
-                Some(s) if s.starts_with("0x") => {
-                    u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(latest)
-                }
-                _ => latest,
-            }
-        };
+        let tags = self.resolve_log_tags(&filter).await?;
+        let resolve_block = |v: Option<&Value>| -> u64 { resolve_log_block(v, latest, tags) };
 
         let from_block = U64::from(resolve_block(filter.get("fromBlock")));
         let to_block = U64::from(resolve_block(filter.get("toBlock")));
-        self.check_get_logs_range(from_block, to_block)?;
-
-        // Parse address filter: single address or array
-        let addresses: Vec<Address> = match filter.get("address") {
-            None => vec![],
-            Some(v) if v.is_null() => vec![],
-            Some(v) => {
-                if let Some(s) = v.as_str() {
-                    Address::from_str(s).ok().into_iter().collect()
-                } else if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .filter_map(|a| a.as_str().and_then(|s| Address::from_str(s).ok()))
-                        .collect()
-                } else {
-                    vec![]
-                }
-            }
-        };
-
-        // Parse topics: array of up to 4 positions, each null | single hash | array of hashes
-        let topics: Vec<Option<Vec<H256>>> = match filter.get("topics").and_then(|t| t.as_array()) {
-            None => vec![],
-            Some(arr) => arr
-                .iter()
-                .map(|pos| {
-                    if pos.is_null() {
-                        None
-                    } else if let Some(s) = pos.as_str() {
-                        H256::from_str(s).ok().map(|h| vec![h])
-                    } else if let Some(inner) = pos.as_array() {
-                        let hashes: Vec<H256> = inner
-                            .iter()
-                            .filter_map(|h| h.as_str().and_then(|s| H256::from_str(s).ok()))
-                            .collect();
-                        if hashes.is_empty() { None } else { Some(hashes) }
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        };
+        let (addresses, topics) = parse_log_filter(&filter);
+        self.check_get_logs_range(from_block, to_block, !addresses.is_empty())?;
 
         let logs = self
-            .rome_evm_client
-            .get_logs(from_block, to_block, &addresses, &topics)
-            .await
-            .map_err(ApiError::RomeEvmError)?;
+            .get_logs_held(permit, from_block, to_block, addresses, topics)
+            .await?;
 
         tracing::info!(
             "eth_get_logs(from={}, to={}) -> {} logs",
@@ -737,21 +1020,20 @@ impl EthServer for Proxy {
             .map_err(ApiError::RomeEvmError)?
             .as_u64();
 
-        let resolve_block = |v: Option<&Value>| -> u64 {
-            match v.and_then(|v| v.as_str()) {
-                Some("latest") | Some("pending") | None => latest,
-                Some("earliest") => 0,
-                Some(s) if s.starts_with("0x") => {
-                    u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(latest)
-                }
-                _ => latest,
-            }
-        };
+        let tags = self.resolve_log_tags(&filter).await?;
+        let resolve_block = |v: Option<&Value>| -> u64 { resolve_log_block(v, latest, tags) };
 
         let from_block = resolve_block(filter.get("fromBlock"));
         let to_block = resolve_block(filter.get("toBlock"));
         let last_block = from_block.saturating_sub(1).max(latest.saturating_sub(1));
-        let _ = to_block; // stored in filter for eth_getFilterLogs
+        let _ = to_block;
+        // `strict_filters`: keep the client's toBlock. Off: stored as `Head`
+        // and never read, as before.
+        let to_bound = if self.strict_filters {
+            LogBound::from_value(filter.get("toBlock"))
+        } else {
+            LogBound::Head
+        };
 
         let addresses: Vec<Address> = match filter.get("address") {
             None | Some(Value::Null) => vec![],
@@ -797,6 +1079,7 @@ impl EthServer for Proxy {
 
         self.alloc_filter(FilterState::Logs {
             from_block,
+            to_bound,
             last_block,
             addresses,
             topics,
@@ -827,6 +1110,11 @@ impl EthServer for Proxy {
     async fn eth_get_filter_changes(&self, id: String) -> Result<Value> {
         let key = Self::parse_filter_id(&id)
             .ok_or_else(|| ApiError::custom(format!("invalid filter id: {id}")))?;
+
+        // `strict_filters`: the poll reads the head itself, under the filter's lock.
+        if self.strict_filters {
+            return self.strict_filter_changes(key, &id).await;
+        }
 
         let current_block = self
             .rome_evm_client
@@ -916,7 +1204,8 @@ impl EthServer for Proxy {
             .map_err(ApiError::RomeEvmError)?
             .as_u64();
 
-        let (from_block, addresses, topics) = {
+        let permit = filters::try_log_permit(self.get_logs_limiter.as_ref())?;
+        let (from_block, to_bound, addresses, topics) = {
             let filters = self.filters.read().await;
             match filters.get(&key) {
                 None => {
@@ -926,12 +1215,18 @@ impl EthServer for Proxy {
                     state:
                         FilterState::Logs {
                             from_block,
+                            to_bound,
                             addresses,
                             topics,
                             ..
                         },
                     ..
-                }) => (U64::from(*from_block), addresses.clone(), topics.clone()),
+                }) => (
+                    U64::from(*from_block),
+                    *to_bound,
+                    addresses.clone(),
+                    topics.clone(),
+                ),
                 Some(_) => {
                     return Err(ApiError::custom(
                         "eth_getFilterLogs only valid for log filters",
@@ -940,11 +1235,15 @@ impl EthServer for Proxy {
             }
         };
 
-        self.check_get_logs_range(from_block, U64::from(current_block))?;
-        self.rome_evm_client
-            .get_logs(from_block, U64::from(current_block), &addresses, &topics)
+        // `strict_filters`: stop at the filter's toBlock. Off: the head.
+        let to_block = if self.strict_filters {
+            self.resolve_log_bound(to_bound, current_block).await?
+        } else {
+            current_block
+        };
+        self.check_get_logs_range(from_block, U64::from(to_block), !addresses.is_empty())?;
+        self.get_logs_held(permit, from_block, U64::from(to_block), addresses, topics)
             .await
-            .map_err(ApiError::RomeEvmError)
     }
 
     #[tracing::instrument(name = "proxy::eth_uninstall_filter", skip(self))]
@@ -990,6 +1289,12 @@ impl EthServer for Proxy {
             "logs" => parse_log_filter(&filter.unwrap_or(Value::Null)),
             _ => (vec![], vec![]),
         };
+
+        if self.strict_filters {
+            return self
+                .strict_subscription_loop(sink, kind == "logs", addresses, topics)
+                .await;
+        }
 
         // Seed at the current head so we only push blocks/logs that arrive AFTER
         // the subscription is established (standard eth_subscribe semantics).
@@ -1064,6 +1369,31 @@ mod tests {
     //! structs and this proxy's Jito-promotion predicate share one decoder; its
     //! contract tests live alongside it there.
     use super::*;
+
+    /// `finalized_safe_tags` off: the resolved tags are empty, so `finalized` and
+    /// `safe` count as `latest`, exactly as before; the other arms are untouched.
+    #[test]
+    fn log_block_tags_off_means_latest() {
+        let t = LogTags::default();
+        for tag in ["finalized", "safe", "latest", "pending", "bogus"] {
+            assert_eq!(resolve_log_block(Some(&json!(tag)), 900, t), 900, "{tag}");
+        }
+        assert_eq!(resolve_log_block(None, 900, t), 900);
+        assert_eq!(resolve_log_block(Some(&json!("earliest")), 900, t), 0);
+        assert_eq!(resolve_log_block(Some(&json!("0x10")), 900, t), 16);
+    }
+
+    /// On: `finalized` and `safe` take the numbers the SDK resolved; the other
+    /// arms are untouched.
+    #[test]
+    fn log_block_tags_on_use_the_resolved_numbers() {
+        let t = LogTags { finalized: Some(700), safe: Some(850) };
+        assert_eq!(resolve_log_block(Some(&json!("finalized")), 900, t), 700);
+        assert_eq!(resolve_log_block(Some(&json!("safe")), 900, t), 850);
+        assert_eq!(resolve_log_block(Some(&json!("latest")), 900, t), 900);
+        assert_eq!(resolve_log_block(Some(&json!("earliest")), 900, t), 0);
+        assert_eq!(resolve_log_block(Some(&json!("0x10")), 900, t), 16);
+    }
 
     /// Tools sniff `web3_clientVersion` for client-specific behavior — the
     /// placeholder string identified nothing. Geth-style: Name/vVersion/lang.

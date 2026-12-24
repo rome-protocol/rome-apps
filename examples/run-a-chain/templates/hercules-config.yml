@@ -1,0 +1,52 @@
+# Hercules (indexer) configuration. Render with envsubst into config/hercules-config.yml.
+# Each setting is explained in docs/run-a-chain/07-database-and-hercules.md.
+
+start_slot: ${START_SLOT}                 # the registration slot; used only on an empty database
+admin_rpc: "127.0.0.1:8000"               # inside the container only
+mode: Indexer
+indexing_interval_ms: 100
+
+block_loader:
+  program_id: "${PROGRAM_ID}"
+  commitment: confirmed
+  batch_size: 64
+  block_retries: 100
+  tx_retries: 100
+  retry_int_sec: 1
+  index_head_slot: true
+  finalize_after_recheck: true
+  finalize_interval_ms: 5000
+  index_cpi_rome_calls: true              # must equal rollup_indexer.block_parser
+  refetch_truncated_logs: false
+  client:
+    providers:
+      - "${SOLANA_RPC_URL}"
+    emergency_providers:                  # used when the providers above cannot serve
+      - "${SOLANA_BACKUP_RPC_URL}"
+
+storage:
+  pg_reads_off_workers: true
+  one_leg_per_evm_tx: true
+  connection:
+    database_url: "postgres://rome:${POSTGRES_PASSWORD}@postgres:5432/rome"
+    max_connections: 16
+    connection_timeout_sec: 30
+
+rollup_indexer:
+  max_slot_history: 4096
+  index_head_slot: true
+  reorg_cursor_never_forward: true
+  block_parser:
+    program_id: "${PROGRAM_ID}"
+    chain_id: ${CHAIN_ID}
+    parse_mode: single_state_slot_aligned   # choose before the first start; never change it
+    per_instruction_tx_result: true
+    index_cpi_rome_calls: true
+    rome_program_logs_only: true
+    reject_truncated_logs: true
+    solana_v1_sender_bound_id_slot: ${START_SLOT}   # the same number as in the proxy
+    settle_deposit_synthesis:
+      enable_slot: ${START_SLOT}
+      gas_mint_decimals: ${GAS_MINT_DECIMALS}
+  block_producer:
+    type: single_state

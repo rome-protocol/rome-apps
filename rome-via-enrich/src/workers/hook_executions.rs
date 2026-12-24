@@ -29,6 +29,7 @@ pub async fn run(
     chain_id: i64,
     solana_rpc_url: String,
     meta_hook_program_id: String,
+    scope_shared_sol_tx: bool,
     poll_interval: Duration,
     batch_size: i64,
 ) -> anyhow::Result<()> {
@@ -65,14 +66,19 @@ pub async fn run(
         .unwrap_or(0);
 
         // Pull next batch of (sol_signature, evm_tx_hash, slot, block_number, ts).
-        let rows: Vec<(String, String, i64, Option<i64>, Option<f64>)> = sqlx::query_as(
+        // `[features] scope_shared_sol_tx`: also whether another EVM tx has a row for the
+        // same Solana tx, in this query. Off: a constant, no probe.
+        let shared_sql = if scope_shared_sol_tx { SHARED_SQL } else { "FALSE" };
+        let rows: Vec<(String, String, i64, Option<i64>, Option<f64>, i32, bool)> = sqlx::query_as(&format!(
             r#"
             SELECT
                 ets.sol_signature,
                 ets.evm_tx_hash,
                 ets.slot_number,
                 eb.params_number,
-                eb.params_block_timestamp::FLOAT8
+                eb.params_block_timestamp::FLOAT8,
+                ets.instr_idx,
+                {shared_sql}
             FROM rome_via.evm_tx_sol_tx ets
             JOIN rome_via.eth_block_txs ebt
                 ON ebt.tx_hash = ets.evm_tx_hash
@@ -84,8 +90,8 @@ pub async fn run(
             WHERE ets.chain_id = $1 AND ets.slot_number > $2
             ORDER BY ets.slot_number ASC, ets.evm_tx_hash ASC, ets.sol_signature ASC
             LIMIT $3
-            "#,
-        )
+            "#
+        ))
         .bind(chain_id)
         .bind(cursor)
         .bind(batch_size)
@@ -110,8 +116,10 @@ pub async fn run(
 
         let mut earliest_miss: Option<(i64, super::rpc_verdict::MissKind)> = None;
 
-        for (sol_sig, evm_tx_hash, slot_number, block_number, ts_epoch) in &rows[..plan.process_count] {
-            let logs = match fetch_tx_logs(&http, &solana_rpc_url, sol_sig).await {
+        for (sol_sig, evm_tx_hash, slot_number, block_number, ts_epoch, instr_idx, shared) in
+            &rows[..plan.process_count]
+        {
+            let (logs, tx) = match fetch_tx_logs(&http, &solana_rpc_url, sol_sig).await {
                 Ok(Some(l)) => l,
                 // E-N7: pruned/unretrievable = TERMINAL miss — defer (hold cursor)
                 // rather than committing past it with no hook rows written.
@@ -156,7 +164,11 @@ pub async fn run(
                 continue;
             }
 
-            let executions = parse_hook_executions(&logs, &meta_hook_program_id);
+            let scope = super::cpi_detail::row_scope(scope_shared_sol_tx, *shared, *instr_idx);
+            let Some(executions) = row_hook_executions(&tx, &logs, &meta_hook_program_id, scope) else {
+                warn!(sol_sig, evm_tx_hash, instr_idx, "shared Solana tx: instruction log lines do not line up — no hook rows");
+                continue;
+            };
             let ts = ts_epoch.and_then(|e| chrono::DateTime::from_timestamp(e as i64, 0));
             let block_num = block_number.unwrap_or(0);
 
@@ -252,12 +264,18 @@ pub async fn run(
     }
 }
 
-/// Call `getTransaction` and return `logMessages`, if the tx is retrievable.
+/// `[features] scope_shared_sol_tx`: another EVM tx has a row for the same Solana tx.
+const SHARED_SQL: &str = "EXISTS (SELECT 1 FROM rome_via.evm_tx_sol_tx o
+    WHERE o.chain_id = ets.chain_id AND o.slot_number = ets.slot_number
+      AND o.sol_signature = ets.sol_signature AND o.evm_tx_hash <> ets.evm_tx_hash)";
+
+/// Call `getTransaction` and return `logMessages` and the `result` they came from, if the tx
+/// is retrievable.
 async fn fetch_tx_logs(
     http: &reqwest::Client,
     rpc_url: &str,
     sig: &str,
-) -> anyhow::Result<Option<Vec<String>>> {
+) -> anyhow::Result<Option<(Vec<String>, serde_json::Value)>> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -267,7 +285,7 @@ async fn fetch_tx_logs(
             "maxSupportedTransactionVersion": 1,
         }],
     });
-    let resp: serde_json::Value = http
+    let mut resp: serde_json::Value = http
         .post(rpc_url)
         .json(&body)
         .send()
@@ -275,7 +293,7 @@ async fn fetch_tx_logs(
         .error_for_status()?
         .json()
         .await?;
-    let Some(result) = resp.get("result") else {
+    let Some(result) = resp.get_mut("result").map(serde_json::Value::take) else {
         return Ok(None);
     };
     if result.is_null() {
@@ -287,7 +305,23 @@ async fn fetch_tx_logs(
         .and_then(|l| l.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    Ok(Some(logs))
+    Ok(Some((logs, result)))
+}
+
+/// The hook executions of one row. `scope` = `Some(instr_idx)` for a row of a Solana tx other
+/// EVM txs share: only that instruction's own lines are read. `None` result: they do not line up.
+fn row_hook_executions(
+    tx: &serde_json::Value,
+    logs: &[String],
+    meta_hook_program_id: &str,
+    scope: Option<i32>,
+) -> Option<Vec<ParsedHookExecution>> {
+    let Some(instr_idx) = scope else {
+        return Some(parse_hook_executions(logs, meta_hook_program_id));
+    };
+    let lines: Vec<&str> = logs.iter().map(String::as_str).collect();
+    let own = super::cpi_detail::own_log_range(tx, &lines, instr_idx)?;
+    Some(parse_hook_executions(&logs[own], meta_hook_program_id))
 }
 
 /// A parsed hook execution.
@@ -685,5 +719,48 @@ Program MetaHk1111111111111111111111111111111111111 failed: custom program error
     fn anchor_missing_when_no_router_log() {
         let logs = lines("Program log: Meta-Hook Router: executing FOO hooks for mint MINT");
         assert_eq!(extract_router_hook_count(&logs), None);
+    }
+
+    #[test]
+    fn shared_solana_tx_splits_hook_rows_by_instruction() {
+        let logs = lines(
+            "Program Tok invoke [1]
+Program MetaHk1111111111111111111111111111111111111 invoke [2]
+Program log: Meta-Hook Router: executing 1 hooks for mint M
+Program HookP invoke [3]
+Program log: Instruction: MetaHook
+Program log: Call: from 42d1e8f9e3f66d9b62e97274b842012be93f8537, to 3034c72c4857cba3500a461236d36ca207d7c984
+Program HookP success
+Program log: Hook[0] slot=0 result=pass
+Program MetaHk1111111111111111111111111111111111111 success
+Program Tok success
+Program Tok invoke [1]
+Program MetaHk1111111111111111111111111111111111111 invoke [2]
+Program log: Meta-Hook Router: executing 1 hooks for mint M
+Program HookP invoke [3]
+Program log: Instruction: MetaHook
+Program log: Call: from 42d1e8f9e3f66d9b62e97274b842012be93f8537, to 54c4c8efe05ea40c0de1ef2608adf32a3c2e019c
+Program HookP success
+Program log: Hook[0] slot=0 result=reject nope
+Program MetaHk1111111111111111111111111111111111111 success
+Program Tok success",
+        );
+        let refs: Vec<&str> = logs.iter().map(String::as_str).collect();
+        let inner: &[(usize, u32)] = &[(1, 2), (2, 3)];
+        let tx = super::super::cpi_detail::test_tx(&["Tok", ROUTER, "HookP"], &[0, 0], &[(0, inner), (1, inner)], &refs);
+        let hooks = |scope| -> Option<Vec<(String, String)>> {
+            row_hook_executions(&tx, &logs, ROUTER, scope)
+                .map(|v| v.into_iter().map(|h| (h.hook_address, h.result)).collect())
+        };
+        let a = ("0x3034c72c4857cba3500a461236d36ca207d7c984".to_string(), "pass".to_string());
+        let b = ("0x54c4c8efe05ea40c0de1ef2608adf32a3c2e019c".to_string(), "reject".to_string());
+        assert_eq!(hooks(Some(0)), Some(vec![a.clone()]));
+        assert_eq!(hooks(Some(1)), Some(vec![b.clone()]));
+        // Not shared (or switch off): the whole tx, as before.
+        assert_eq!(hooks(None), Some(vec![a, b]));
+        assert_eq!(hooks(Some(2)), None, "an instruction the tx does not have: no rows");
+        assert_eq!(super::super::cpi_detail::row_scope(true, false, 1), None);
+        assert_eq!(super::super::cpi_detail::row_scope(false, true, 1), None);
+        assert_eq!(super::super::cpi_detail::row_scope(true, true, 1), Some(1));
     }
 }

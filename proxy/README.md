@@ -47,8 +47,11 @@ gas_price_mul: 1.0
 #   enabled: true            # set false to disable the feature entirely
 #   cu_price_percentile: 90  # bid percentile of the recent cluster fee window
 #   max_microlamports: 0     # cap on the bid in µlamports/CU (0 = uncapped)
-#   min_microlamports: 1     # fallback bid when the fee window is empty (RPC unavailable)
+#   min_microlamports: 1     # bid when the fee window is empty or all zero
 #   poll_interval_ms: 1000
+#   per_account: false       # price each tx from the accounts it writes
+#   account_cache_ms: 2000   # how long one per-account price is reused
+#   account_timeout_ms: 250  # longest wait for that lookup before the cluster price is used
 
 # --- request limits ---
 max_batch_size: 100          # JSON-RPC batch size limit (default 1000; lower it on public endpoints)
@@ -74,7 +77,7 @@ read_pool_enabled: true      # default true; dedicated low-priority pool for rea
 | `ethereum_storage` | object | — | `pg_storage` (Hercules database) or `in_memory`. |
 | `gas_price_mul` | f64 | — | Multiplier applied to the gas-price source. |
 | `track_gas` | bool | `false` | Gas-consumption tracking. |
-| `price_manager` | object | none | Gas pricing from a Meteora pool or an oracle. Required for rollups that use an SPL gas token. |
+| `price_manager` | object | none | Gas-price source: a pool, an on-chain price book, a fixed price or an oracle, with an optional `fallback`. Required for rollups that use an SPL gas token. See [`docs/GAS_PRICE_POOLS.md`](docs/GAS_PRICE_POOLS.md). |
 | `priority_fee` | object | **on** | Solana priority-fee bid; see [`docs/PROXY.md` §9](docs/PROXY.md#priority_fee--solana-priority-fee-cu_price). |
 | `max_connections` | u32 | derived | Inbound connection cap. Omitted: half the `RLIMIT_NOFILE` soft limit, at least 100. |
 | `max_batch_size` | u32 | `1000` | Maximum calls in one JSON-RPC batch; larger batches are rejected whole. |
@@ -83,6 +86,11 @@ read_pool_enabled: true      # default true; dedicated low-priority pool for rea
 | `jito_bundler` | object | none (off) | Optional Jito bundle support. |
 | `batching` | object | none (off) | Mempool batching of concurrent `eth_sendRawTransaction` calls; see [`docs/PROXY.md` §4](docs/PROXY.md#4-mempool-batching-multi-dotx-packing). |
 | `get_logs_max_block_range` | u64 | none (unlimited) | `eth_getLogs` span cap; over-span queries get error `-32005`. |
+
+Further settings, all off or unset by default (log query limits and strict filters, block tags,
+error redaction, failed-on-chain guards, pre-instructions, historical state, sender-bound ids,
+RPC failover), are listed in [`docs/PROXY.md` §9](docs/PROXY.md#91-settings-behind-switches) and in
+[`proxy-config.example.yml`](proxy-config.example.yml).
 
 ## How the read and write lanes work
 
