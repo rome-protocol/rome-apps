@@ -21,10 +21,21 @@ solana:
   rpc_url: "https://your-solana-rpc"
   commitment: confirmed
   # rpc_urls: ["https://node2", ...]   # OPTIONAL multi-node submission (extra nodes)
+  # single_account_reads_via_multiple: false   # OPTIONAL, default off = today's reads — read one emulation account with getMultipleAccounts for that key, so a node 503 stays a transport error (the read retry can tell it from a missing account); a missing account is still "not found". docs/PROXY.md §9
+  # failover:     # OPTIONAL, default OFF (absent or enabled: false = today's clients, no extra series). rpc_url stays the PRIMARY and takes all traffic while it is healthy; the url(s) below are used only while it fails, and the proxy returns to rpc_url once it is healthy and caught up. docs/PROXY.md §9; rome-sdk docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md 1.13
+  #   enabled: true
+  #   urls: ["https://your-second-node/?api-key=<key>"]   # ordered fallbacks, never rpc_url; may carry a key: it is hidden from errors (redact_upstream_errors) and every log line shows the host only
+  #   probe_interval_up_ms: 5000      # defaults shown
+  #   probe_interval_down_ms: 1000
+  #   fail_to_switch: 2               # consecutive transport failures (or failed probes) that switch to the fallback
+  #   probe_ok_to_return: 2           # consecutive healthy probes that switch back
+  #   max_slot_lag: 25                # the primary may be this many slots behind the fallback and still count as caught up
+  #   request_timeout_ms: 5000
   confirm:
     mode: ws                 # poll | ws | hybrid   (omit ⇒ poll @ 200ms)
     ws_url: "wss://your-solana-rpc/ws"   # required for ws / hybrid
     on_ws_fail: poll         # poll | error  (ws: fall back to poll while ws is down)
+    # poll_on_ws_drop: false   # OPTIONAL, default off (mode ws + on_ws_fail poll): when every ws stream drops while a signature is being waited on, also poll for it until the deadline instead of riding the dead stream to the timeout. docs/PROXY.md §9
     poll_interval_ms: 200
     timeout_ms: 30000
 
@@ -32,25 +43,33 @@ solana:
 # Concurrency = Σ fee_recipients across payers (e.g. 8 payers × 32 = 256 lanes).
 payers:
   - payer_keypair: "/keys/payer0.json"
-    fee_recipients: ["0x....", "0x...."]
+    fee_recipients:            # your EVM fee-recipient addresses
+      - "0x0000000000000000000000000000000000000001"
+      - "0x0000000000000000000000000000000000000002"
     # number_holders: 256    # XOR with fee_recipients — holder-count form
 
 # ── Indexer storage ───────────────────────────────────────────────────────────
 ethereum_storage:
   type: "pg_storage"         # pg_storage | in_memory
+  # pg_reads_off_workers: false  # OPTIONAL, default off — run Postgres reads on the blocking pool
+  # get_logs_index_bounds: false  # OPTIONAL, default off; exact only with hercules parse_mode single_state_slot_aligned; see docs/PROXY.md §9.3
+  # receipt_log_index_fix: false  # OPTIONAL, default off = today's receipt logIndex — a receipt's logIndex is the block-wide index eth_getLogs returns (reads only; stored data is not changed); docs/PROXY.md §9
+  # solana_v1_old_id_lookup: false  # OPTIONAL (pg_storage), default off — an old Solana-wallet tx id resolves when it maps to exactly one tx; on BEFORE N in every proxy; docs/PROXY.md §9.7
   connection:
     database_url: "postgres://user:pass@host/db"
     max_connections: 16
+    # statement_timeout_sec: 60  # OPTIONAL, default 60 s, 0 disables
 
 # ── Gas pricing ───────────────────────────────────────────────────────────────
 gas_price_mul: 1.0           # multiplier applied to the pool-derived gas price
 track_gas: true              # gas-consumption tracking
 # Off ⇒ proxy serves a static gas price. price_manager polls a pool for eth_gasPrice.
+# A pool type takes an optional fallback: (any price_manager block); see docs/GAS_PRICE_POOLS.md
 # Matrix + cp-amm sqrt_price mechanics + clamp bounds: docs/GAS_PRICE_POOLS.md
 price_manager:
-  type: meteora_damm_v1_pool # meteora_damm_v1_pool | meteora_damm_v2_pool | hermes_api | fixed
+  type: meteora_damm_v1_pool # atlas_book | rome_dex_pool | meteora_damm_v1_pool | meteora_damm_v2_pool | hermes_api | fixed
   pool_address: "VJwzHDDkunWrRS3mDsRd2JRWTt22G5PdRLZjQhWsJga"
-  min_price: 40.0            # OPTIONAL clamp (gas-token/SOL) — caps a manipulated read
+  min_price: 40.0            # OPTIONAL clamp (gas-token/SOL) — bounds the derived price
   max_price: 1000.0
   # url: "https://hermes..." # for type: hermes_api instead of pool_address
 # type: fixed serves a constant gas-token price — no pool, no RPC. `price` is in the
@@ -59,10 +78,27 @@ price_manager:
 # price_manager:
 #   type: fixed
 #   price: 0.045
+# type: atlas_book reads signed Atlas prices from the chain's AtlasBook contract (from Solana, never an
+# eth_call on this chain): price = base_feed / quote_feed, gas tokens per SOL. Quote the 0x feed ids, or
+# YAML reads them as numbers. max_age_s applies to each feed. An unknown key in this block stops the
+# proxy at start. ALWAYS give it a fallback that ends in a pool or a fixed price: a book that stops
+# being updated is refused once older than max_age_s and the chain then serves the fallback.
+# See docs/GAS_PRICE_POOLS.md, "Atlas book".
+# price_manager:
+#   type: atlas_book
+#   book_address: "0x0000000000000000000000000000000000000000"   # the AtlasBook on this chain
+#   base_feed: "0x0000027b"    # SOL/USD
+#   quote_feed: "0x0000028a"   # the gas token / USD
+#   max_age_s: 100
+#   # min_price: 40.0          # OPTIONAL clamp, same units as the pool types
+#   # max_price: 1000.0
+#   fallback:                  # required in practice
+#     type: fixed
+#     price: 100
 
 # ── Solana priority fee (cu_price) + EIP-1559 user tips ───────────────────────
 # DEFAULT-ON, EVM-equivalent: omit this block and the proxy bids the p90 of the
-# recent cluster fee window — which is 0 on a quiet cluster (no charge), rising
+# recent cluster fee window — min_microlamports when the window is all zero, rising
 # under real contention. The real-CU gas estimate is on regardless of this block.
 # To DISABLE entirely (byte-identical to no feature): set `enabled: false`.
 # Model: rome-sdk/docs/PRIORITY_FEE.md. Fields: docs/PROXY.md §9.
@@ -70,8 +106,11 @@ priority_fee:
   enabled: true              # default true; set false to turn the feature off
   cu_price_percentile: 90    # market bid percentile (p90 of getRecentPrioritizationFees)
   max_microlamports: 0       # cap on the bid (0 = uncapped); >0 clamps the polled cu_price
-  min_microlamports: 1       # fallback when the fee window is empty (RPC down / quiet cluster)
+  min_microlamports: 1       # bid when the fee window is empty or all zero (quiet cluster, RPC down)
   poll_interval_ms: 1000
+  # per_account: false       # OPTIONAL, default off — price each tx from the accounts it writes
+  # account_cache_ms: 2000   # how long one per-account price is reused
+  # account_timeout_ms: 250  # longest wait for that lookup before the cluster price is used
 
 # ── Mempool batching (multi-DoTx packing) ─────────────────────────────────────
 # OPTIONAL, default OFF. Absent ⇒ each eth_sendRawTransaction submits individually.
@@ -79,9 +118,12 @@ priority_fee:
 #   max_pack_size: 4         # max EVM txs per Solana tx
 #   max_pack_bytes: 1232     # clamped to the Solana tx-size cap
 #   max_pack_cu: 1400000     # clamped to the per-tx CU cap
-#   pack_concurrency: 1      # parallel packer lanes draining the queue
+#   pack_concurrency: 1      # parallel packer lanes draining the queue; the runtime's blocking-thread
+#                            # cap is set to max(512, pack_concurrency + 256) so packs leave room for pg reads/DNS
 #   pack_fill_timeout_ms: 0  # backlog gather window (0 = instant-drain)
 #   intake_capacity: 1024    # bounded queue (backpressures when full, never drops)
+#   account_read_retries: 0  # extra tries for a pack-path account read failing with HTTP 502/503/504 or
+#                            # connection reset/refused; 0 = off, clamped to 3 by the SDK
 
 # ── Read/write lane knobs ─────────────────────────────────────────────────────
 read_pool_enabled: true      # default ON — offload read emulation to a dedicated low-priority pool; false ⇒ inline
@@ -91,6 +133,70 @@ max_batch_size: 100          # OPTIONAL, default 1000 — max calls per JSON-RPC
 
 # ── eth_getLogs span cap ──────────────────────────────────────────────────────
 get_logs_max_block_range: 10000    # OPTIONAL, default unlimited — returns -32005 (paginate) over the cap; recommended for public endpoints
+# get_logs_max_block_range_with_address: 100000    # OPTIONAL, default off — cap for queries that name an address (replaces the line above for them); a value above 50000 needs get_logs_index_bounds: true (docs/PROXY.md §9.2)
+
+# ── Send waits for the receipt ────────────────────────────────────────────────
+# send_waits_for_receipt_ms: 2000   # OPTIONAL, default 0 (off) — a successful eth_sendRawTransaction waits up to this long for the receipt to be readable; costs a held request
+
+# ── Block tags and error redaction ────────────────────────────────────────────
+# finalized_safe_tags: false        # OPTIONAL, default off — eth_getLogs/eth_newFilter resolve "finalized"/"safe" (else treated as latest)
+# redact_upstream_errors: false     # OPTIONAL, default off — replace any error that names an upstream URL/host/key with a fixed message
+# redact_keeps_revert_data: false   # OPTIONAL, default off — with redaction on: database name is no secret; a revert keeps its clean data
+# redact_panic_payloads: false      # OPTIONAL, default off — replaces the default panic hook (which prints the panic payload) with one line to stderr: fixed text and panic location (file:line:col). Panics are still contained as before.
+# measure_unlimited_log: false      # OPTIONAL, default off — measure CU/heap with no Solana log limit; on only once the Solana nodes keep the full log and Hercules refuses cut logs
+
+# ── Pre-instructions in discovery ─────────────────────────────────────────────
+# emulate_pre_instructions: false   # OPTIONAL, default off — rome_emulateCallAccounts and rome_composeExternalDepositV1 accept opts.preInstructions (System, SPL Token, Token-2022, ATA, Rome ActivateAta only; at most 8; docs/PROXY.md §9.5). Off: a request carrying them gets -32602; one without is unchanged. On needs read_pool_enabled (default on): with read_pool_enabled: false the proxy does not start.
+# pre_instruction_limits:           # OPTIONAL — bounds of the built-in default profile; a key left out keeps the default shown; above the fixed ceiling (8, 32, 32, 65536, 262144, 1400000) the proxy does not start
+#   max_instructions: 8
+#   max_accounts_per_instruction: 16
+#   max_distinct_accounts: 16
+#   max_account_bytes: 16384
+#   max_total_bytes: 65536
+#   max_cu: 1400000
+# pre_instruction_profiles:         # OPTIONAL, default none — named profiles for an app that needs more programs or other limits (docs/PROXY.md §9.5)
+#   - name: example-app             # selected by opts.profile, else by the call's `to` in `contracts`, else the built-in default
+#     contracts:                    # EVM addresses (a contract is in at most one profile)
+#       - "0x0000000000000000000000000000000000000000"
+#     added_programs:               # base58 Solana programs added to the allowed set (at most 4; not the Rome program, a loader or a builtin)
+#       - "11111111111111111111111111111112"
+#     limits:                       # OPTIONAL — unset = pre_instruction_limits above; if set, a key left out here takes the SDK default, not the proxy-level value
+#       max_account_bytes: 32768
+
+# ── Log query limit and strict filters ────────────────────────────────────────
+# get_logs_max_concurrent: 8        # OPTIONAL, default off — most eth_getLogs/eth_getFilterLogs at once; one more gets -32005 at once
+# strict_filters: false             # OPTIONAL, default off — filters keep toBlock, cursors move only after a good read, spans capped
+
+# ── Historical state ──────────────────────────────────────────────────────────
+# Rome keeps no per-block state: eth_getBalance/eth_call/eth_getCode/eth_getTransactionCount/
+# eth_getStorageAt answer with the latest state whatever block is named. On: a block older
+# than the window is refused (-32000); latest/pending/safe/finalized are unchanged.
+# refuse_historical_state: false            # OPTIONAL, default off — off is byte-identical to today
+# historical_state_window_blocks: 1000      # OPTIONAL, default 1000 — how far behind the head a read may name
+
+# ── Sender-bound id of Solana-wallet txs ──────────────────────────────────────
+# With these on, a Solana-wallet send/compose returns an id bound to the wallet:
+# keccak256("RomeSolanaV1TxId" || signing_hash || wallet pubkey); the compose RPCs also return
+# it as evmTxHash (always present; with the setting off it is keccak256(0x02||body)). Rollout: ethereum_storage.solana_v1_old_id_lookup
+# (pg_storage; see proxy/docs/PROXY.md 9.7) on in every proxy BEFORE N, the same N on every
+# indexer (Hercules rollup_indexer.block_parser.solana_v1_sender_bound_id_slot), these two only
+# AFTER N is reached. Rollback: switch off first, then unset N on the indexers.
+# solana_v1_sender_bound_id: false          # OPTIONAL, default off — off is byte-identical to today
+# solana_v1_sender_bound_id_slot: 520000000 # OPTIONAL, unset — MUST equal the indexer's N; the id changes only once the latest indexed slot reaches it
+
+# ── Failed-on-chain guards ────────────────────────────────────────────────────
+# Refuse a signed transaction that already failed on chain, or pause a sender whose transactions
+# keep failing there. Both switches default OFF (omitted = off). In-memory, per process.
+# refuse_failed_payload_resubmit: false   # true ⇒ refuse (-32003) a payload that already failed on-chain
+# failed_payload_ttl_secs: 86400          # how long it stays refused (default 24 h)
+# failed_payload_max_entries: 100000      # cap, oldest evicted first
+#                                         # (also refuses a payload while an identical one is in flight)
+# sender_failure_cooldown: false          # true ⇒ N on-chain failures in W seconds pause that sender
+# sender_failure_threshold: 3             # N
+# sender_failure_window_secs: 600         # W
+# sender_cooldown_secs: 600               # pause length
+# The cooldown counts failures that have landed. Enable it together with
+# refuse_failed_payload_resubmit.
 
 # ── Metrics ───────────────────────────────────────────────────────────────────
 # metrics_host: "0.0.0.0:9091"      # OPTIONAL Prometheus /metrics sidecar

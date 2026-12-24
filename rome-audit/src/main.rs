@@ -93,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .map_err(|e| anyhow!("invalid resolve.rpc_url: {e}"))?;
             // Log-history reads come from the Hercules `source` DB (the
-            // proxy caps `eth_getLogs` at 12,000 blocks, so a `[Earliest,
+            // proxy caps the block range of `eth_getLogs`, so a `[Earliest,
             // Latest]` walk can never complete); STATE reads stay on live
             // RPC via the wrapped `EthersResolverRpc`. See
             // `resolve::hercules_rpc`'s module doc.

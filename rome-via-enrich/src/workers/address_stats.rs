@@ -33,7 +33,13 @@ pub async fn run(
     chain_id: i64,
     poll_interval: Duration,
     batch_size: i64,
+    bounded_sweep: bool,
+    full_sweep_every: Duration,
+    join_by_slot: bool,
 ) -> anyhow::Result<()> {
+    // `[features] address_stats_bounded_sweep`: when the last chain-wide `is_contract` sweep ran.
+    let mut last_full_sweep: Option<std::time::Instant> = None;
+
     loop {
         let cursor: i64 = sqlx::query_scalar(
             "SELECT COALESCE(last_processed, 0)
@@ -49,19 +55,7 @@ pub async fn run(
         // Also pull the per-tx fee recipient from the gas_report JSONB so we
         // count fee-only addresses (block proposers) under tx_count.
         let rows: Vec<(String, Option<String>, Option<String>, Option<String>, i64)> =
-            sqlx::query_as(
-                "SELECT t.tx_hash,
-                        tx.from_addr,
-                        tx.to_addr,
-                        LOWER(r.tx_result->'gas_report'->>'gas_recipient') AS fee_recipient,
-                        t.slot_number
-                 FROM rome_via.eth_block_txs t
-                 JOIN rome_via.evm_tx tx ON tx.tx_hash = t.tx_hash
-                 LEFT JOIN rome_via.evm_tx_result r ON r.tx_hash = t.tx_hash
-                 WHERE t.chain_id = $1 AND t.slot_number > $2
-                 ORDER BY t.slot_number ASC, t.tx_idx ASC
-                 LIMIT $3",
-            )
+            sqlx::query_as(&next_batch_sql(join_by_slot))
             .bind(chain_id)
             .bind(cursor)
             .bind(batch_size)
@@ -83,6 +77,9 @@ pub async fn run(
             warn!(worker = "address_stats", slot = slots[0],
                   "single slot fills an entire batch; tail beyond batch_size cannot be deferred (unexpected on one-block-per-slot chains)");
         }
+
+        // Addresses counted in this batch (only used by the bounded sweep).
+        let mut touched: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for (tx_hash, from_addr, to_addr, fee_recipient, _slot_number) in &rows[..plan.process_count] {
             // Get block timestamp for first_seen / last_seen.
@@ -118,6 +115,9 @@ pub async fn run(
             {
                 if counted.insert(addr) {
                     upsert_address(&pool, chain_id, addr, ts).await;
+                    if bounded_sweep {
+                        touched.insert(addr.to_string());
+                    }
                 }
             }
 
@@ -152,15 +152,49 @@ pub async fn run(
         // false-positives removed. A getCode-based has_code column is the
         // follow-up for full accuracy.
         //
-        // Full chain-wide sweep (NOT cursor-bound), gated on
+        // Full chain-wide sweep (NOT cursor-bound; with `[features]
+        // address_stats_bounded_sweep` it runs once per `address_stats_full_sweep_secs`
+        // and the batches in between sweep only their own addresses), gated on
         // `is_contract = false`, so it only ever ADDS. Correcting the predicate
         // does NOT retroactively un-mark the already-flipped false positives —
         // migration 0230 does that one-time backfill.
+        if bounded_sweep {
+            let since = last_full_sweep.map(|t| t.elapsed());
+            if full_sweep_due(since, full_sweep_every) {
+                sweep_is_contract(&pool, chain_id, None).await;
+                last_full_sweep = Some(std::time::Instant::now());
+            } else if !touched.is_empty() {
+                let touched: Vec<String> = touched.into_iter().collect();
+                sweep_is_contract(&pool, chain_id, Some(&touched)).await;
+            }
+        } else {
+            sweep_is_contract(&pool, chain_id, None).await;
+        }
+
+        // Advance cursor (plain — no F6 valve/clamp; see upsert_address doc for why).
         let _ = sqlx::query(
-            "UPDATE rome_via.address_stats a
+            "INSERT INTO rome_via.enrich_cursors (chain_id, worker, last_processed, last_processed_at)
+             VALUES ($1, 'address_stats', $2, NOW())
+             ON CONFLICT (chain_id, worker) DO UPDATE
+                 SET last_processed    = EXCLUDED.last_processed,
+                     last_processed_at = NOW()",
+        )
+        .bind(chain_id)
+        .bind(plan.new_cursor)
+        .execute(&pool)
+        .await;
+    }
+}
+
+/// The `is_contract` sweep: the head, then the optional scope, then the signals.
+const IS_CONTRACT_SWEEP_HEAD: &str = "UPDATE rome_via.address_stats a
              SET is_contract = true
              WHERE a.chain_id = $1
-               AND a.is_contract = false
+               AND a.is_contract = false";
+
+/// The positive signals (see the comment at the call site in [`run`]). One text for both
+/// scopes, so the bounded sweep can never decide differently from the full one.
+const IS_CONTRACT_SWEEP_SIGNALS: &str = "
                AND (
                    EXISTS (
                        SELECT 1 FROM rome_via.token_transfers tt
@@ -183,25 +217,68 @@ pub async fn run(
                        WHERE cl.chain_id = $1 AND cl.address = a.address
                          AND cl.has_code = true
                    )
-               )",
-        )
-        .bind(chain_id)
-        .execute(&pool)
-        .await;
+               )";
 
-        // Advance cursor (plain — no F6 valve/clamp; see upsert_address doc for why).
-        let _ = sqlx::query(
-            "INSERT INTO rome_via.enrich_cursors (chain_id, worker, last_processed, last_processed_at)
-             VALUES ($1, 'address_stats', $2, NOW())
-             ON CONFLICT (chain_id, worker) DO UPDATE
-                 SET last_processed    = EXCLUDED.last_processed,
-                     last_processed_at = NOW()",
+/// The sweep SQL. `touched_only` adds `a.address = ANY($2)`: the addresses of the batch just
+/// processed, found by primary key instead of by a scan of every non-contract address.
+pub fn is_contract_sweep_sql(touched_only: bool) -> String {
+    let scope = if touched_only { "\n               AND a.address = ANY($2)" } else { "" };
+    format!("{IS_CONTRACT_SWEEP_HEAD}{scope}{IS_CONTRACT_SWEEP_SIGNALS}")
+}
+
+/// Run the sweep: over every address (`None`, as before) or over the given ones.
+async fn sweep_is_contract(pool: &PgPool, chain_id: i64, touched: Option<&[String]>) {
+    let _ = match touched {
+        None => {
+            sqlx::query(&is_contract_sweep_sql(false))
+                .bind(chain_id)
+                .execute(pool)
+                .await
+        }
+        Some(addrs) => {
+            sqlx::query(&is_contract_sweep_sql(true))
+                .bind(chain_id)
+                .bind(addrs)
+                .execute(pool)
+                .await
+        }
+    };
+}
+
+/// The next-batch query. `by_slot` off: exactly the original text, `evm_tx_result` joined on
+/// `tx_hash` only. On (`[features] address_txs_join_by_slot`): the result join also matches the
+/// row's `slot_number` and `chain_id`, and `evm_tx` is joined on `chain_id` too, so a hash with
+/// results in N slots is counted N times (once per `eth_block_txs` row) and not N x N, and a
+/// hash shared with another chain adds nothing. Pure.
+pub fn next_batch_sql(by_slot: bool) -> String {
+    let (tx_chain_join, result_join) = if by_slot {
+        (
+            " AND tx.chain_id = t.chain_id",
+            "r.tx_hash = t.tx_hash AND r.slot_number = t.slot_number AND r.chain_id = t.chain_id",
         )
-        .bind(chain_id)
-        .bind(plan.new_cursor)
-        .execute(&pool)
-        .await;
-    }
+    } else {
+        ("", "r.tx_hash = t.tx_hash")
+    };
+    format!(
+        "SELECT t.tx_hash,
+                        tx.from_addr,
+                        tx.to_addr,
+                        LOWER(r.tx_result->'gas_report'->>'gas_recipient') AS fee_recipient,
+                        t.slot_number
+                 FROM rome_via.eth_block_txs t
+                 JOIN rome_via.evm_tx tx ON tx.tx_hash = t.tx_hash{tx_chain_join}
+                 LEFT JOIN rome_via.evm_tx_result r ON {result_join}
+                 WHERE t.chain_id = $1 AND t.slot_number > $2
+                 ORDER BY t.slot_number ASC, t.tx_idx ASC
+                 LIMIT $3"
+    )
+}
+
+/// `[features] address_stats_bounded_sweep`: whether the chain-wide sweep is due. `since_last`
+/// is the time since the last chain-wide sweep of this process (`None`: none yet, so the first
+/// batch runs one, as the worker always did). Pure.
+fn full_sweep_due(since_last: Option<Duration>, every: Duration) -> bool {
+    since_last.map_or(true, |d| d >= every)
 }
 
 /// F6 (propagate-don't-swallow) is deliberately NOT applied here: `tx_count`'s
@@ -277,6 +354,40 @@ mod tests {
         assert_eq!(dt.timestamp(), 0);
     }
 
+    /// `[features] address_stats_bounded_sweep`: the bounded sweep is the full sweep plus a
+    /// primary-key scope, and shares its signals text.
+    #[test]
+    fn bounded_sweep_sql_is_the_full_sweep_scoped_to_the_touched_addresses() {
+        let full = is_contract_sweep_sql(false);
+        let bounded = is_contract_sweep_sql(true);
+        assert!(!full.contains("ANY($2)"), "the original sweep has no address scope: {full}");
+        assert!(bounded.contains("a.address = ANY($2)"), "{bounded}");
+        // Same signals either way: strip the scope and the texts are equal.
+        assert_eq!(bounded.replace("\n               AND a.address = ANY($2)", ""), full);
+        // The positive signals are all still there (a missing one would silently drop a rule).
+        for needle in [
+            "FROM rome_via.token_transfers tt",
+            "FROM rome_via.token_metadata tm",
+            "cl.display_label IS NOT NULL",
+            "cl.has_code = true",
+            "a.is_contract = false",
+            "a.chain_id = $1",
+        ] {
+            assert!(full.contains(needle), "{needle} missing from {full}");
+            assert!(bounded.contains(needle), "{needle} missing from {bounded}");
+        }
+    }
+
+    #[test]
+    fn full_sweep_is_due_on_the_first_batch_and_then_once_per_interval() {
+        let every = Duration::from_secs(600);
+        assert!(full_sweep_due(None, every));
+        assert!(!full_sweep_due(Some(Duration::from_secs(5)), every));
+        assert!(!full_sweep_due(Some(Duration::from_secs(599)), every));
+        assert!(full_sweep_due(Some(Duration::from_secs(600)), every));
+        assert!(full_sweep_due(Some(Duration::from_secs(9_999)), every));
+    }
+
     /// A garbage/out-of-range epoch is handled gracefully (None, not panic).
     /// `from_timestamp` returns None outside chrono's representable range.
     #[test]
@@ -284,5 +395,33 @@ mod tests {
         // f64::MAX as i64 saturates to i64::MAX, which is far outside the
         // representable DateTime range → None.
         assert!(epoch_to_dt(Some(f64::MAX)).is_none());
+    }
+
+    /// `[features] address_txs_join_by_slot`: off is the original text (result joined on
+    /// `tx_hash` only); on adds the slot and the chain to that join and the chain to the `evm_tx`
+    /// join, and changes nothing else.
+    #[test]
+    fn next_batch_sql_off_is_the_original_and_on_changes_only_the_result_join() {
+        let off = next_batch_sql(false);
+        let on = next_batch_sql(true);
+        assert!(off.contains("LEFT JOIN rome_via.evm_tx_result r ON r.tx_hash = t.tx_hash\n"), "{off}");
+        assert!(!off.contains("r.slot_number"), "{off}");
+        assert!(
+            on.contains(
+                "LEFT JOIN rome_via.evm_tx_result r ON r.tx_hash = t.tx_hash AND r.slot_number = t.slot_number AND r.chain_id = t.chain_id\n"
+            ),
+            "{on}"
+        );
+        assert!(!off.contains("tx.chain_id"), "{off}");
+        assert!(off.contains("JOIN rome_via.evm_tx tx ON tx.tx_hash = t.tx_hash\n"), "{off}");
+        assert!(
+            on.contains("JOIN rome_via.evm_tx tx ON tx.tx_hash = t.tx_hash AND tx.chain_id = t.chain_id\n"),
+            "{on}"
+        );
+        assert_eq!(
+            on.replace(" AND r.slot_number = t.slot_number AND r.chain_id = t.chain_id", "")
+                .replace(" AND tx.chain_id = t.chain_id", ""),
+            off
+        );
     }
 }

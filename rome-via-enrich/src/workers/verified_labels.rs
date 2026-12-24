@@ -26,6 +26,16 @@
 //! *after* first-seen is eventually picked up without re-hitting Sourcify for
 //! every unverified contract on every poll.
 //!
+//! ## Token's own name first (`[features] token_symbol_over_generic`, off by default)
+//!
+//! A verified compilation name is a Solidity contract name, and for a token
+//! it is often a generic one (`SPL_ERC20_cached` is every Rome wrapper's). With
+//! the switch on, a contract whose on-chain `symbol()` is non-empty keeps its own
+//! label ([`normalize_label`] of its stored `name()`/`symbol()`) and the verified
+//! name moves to `display_label_detail`. The rule needs no list of names: having a
+//! `symbol()` is what makes a contract a token here. Rows already verified are
+//! healed once at start ([`heal_token_first`]). Off, none of this runs.
+//!
 //! ## Rank-guarded write
 //!
 //! The upsert goes through [`label_provenance::GUARD_WHERE_CLAUSE`] like every
@@ -52,21 +62,22 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tracing::{debug, info, warn};
 
+use super::contract_labels::normalize_label;
 use super::label_provenance;
 
 /// How long to wait before re-checking a contract that was NOT verified on
 /// its last check — long enough that we're not hammering Sourcify for every
 /// unverified contract on every poll, short enough that a contract verified
 /// shortly after deploy shows up within a day.
-const RECHECK_TTL_SECS: i64 = 24 * 3600;
+pub(crate) const RECHECK_TTL_SECS: i64 = 24 * 3600;
 
 /// Minimum gap between Sourcify requests — a simple rate limit (~3 req/s),
 /// mirroring `method_decoder`'s token-bucket-by-sleep pattern for
 /// 4byte.directory.
-const RATE_GAP: Duration = Duration::from_millis(300);
+pub(crate) const RATE_GAP: Duration = Duration::from_millis(300);
 
 /// Candidate contracts for a verified-label check: has code, not already
-/// `verified` or `registry` provenance, and either never checked
+/// `verified`, `registry` or `proxy` provenance, and either never checked
 /// (`verified_checked_at IS NULL`) or checked more than `$2` seconds ago.
 /// Backed by `ix_contract_labels_verified_candidates` (migration 0236).
 pub fn verified_candidates_sql() -> &'static str {
@@ -75,7 +86,7 @@ pub fn verified_candidates_sql() -> &'static str {
       FROM rome_via.contract_labels
      WHERE chain_id = $1
        AND has_code = true
-       AND provenance NOT IN ('verified', 'registry')
+       AND provenance NOT IN ('verified', 'registry', 'proxy')
        AND (verified_checked_at IS NULL
             OR verified_checked_at < NOW() - ($2 * INTERVAL '1 second'))
      ORDER BY verified_checked_at ASC NULLS FIRST
@@ -154,7 +165,7 @@ pub fn classify_response(status: reqwest::StatusCode, body: &str) -> VerifyOutco
 /// `GET {verifier_url}/v2/contract/{chain_id}/{address}?fields=compilation`.
 /// A transport failure (send error) is `Transient` — same reasoning as a
 /// non-2xx status: don't cache a confident "no" for a network hiccup.
-async fn fetch_verify_outcome(
+pub(crate) async fn fetch_verify_outcome(
     client: &reqwest::Client,
     verifier_url: &str,
     chain_id: i64,
@@ -217,6 +228,116 @@ async fn upsert_verified(pool: &PgPool, chain_id: i64, address: &str, name: &str
     }
 }
 
+/// The label a token keeps over its verified name, as `(label, detail)`: the
+/// on-chain label of its stored `name()`/`symbol()`, with the verified name as the
+/// detail. `None` when the contract has no `symbol()` (not a token here) or its own
+/// label is the verified name already. Pure function.
+pub fn own_label_over_verified(
+    verified_name: &str,
+    raw_name: Option<&str>,
+    raw_symbol: Option<&str>,
+) -> Option<(String, String)> {
+    let symbol = raw_symbol.map(str::trim).unwrap_or("");
+    if symbol.is_empty() {
+        return None;
+    }
+    let (label, _) = normalize_label(raw_name.unwrap_or(""), symbol, "");
+    let label = label?;
+    if label == verified_name {
+        return None;
+    }
+    Some((label, verified_name.to_string()))
+}
+
+/// Rank-guarded promotion of a verified name for a contract that is a token here: its own
+/// label is the `display_label`, the verified name the `display_label_detail`.
+async fn upsert_token_first(
+    pool: &PgPool,
+    chain_id: i64,
+    address: &str,
+    label: &str,
+    detail: &str,
+) {
+    let sql = format!(
+        r#"
+        INSERT INTO rome_via.contract_labels
+            (chain_id, address, display_label, display_label_detail, has_code, provenance, verified_checked_at, updated_at)
+        VALUES ($1, $2, $3, $4, true, 'verified', NOW(), NOW())
+        ON CONFLICT (chain_id, address) DO UPDATE
+          SET display_label        = EXCLUDED.display_label,
+              display_label_detail = EXCLUDED.display_label_detail,
+              has_code             = EXCLUDED.has_code,
+              provenance           = EXCLUDED.provenance,
+              verified_checked_at  = EXCLUDED.verified_checked_at,
+              updated_at           = NOW()
+        WHERE {}
+        "#,
+        label_provenance::GUARD_WHERE_CLAUSE
+    );
+    let res = sqlx::query(&sql)
+        .bind(chain_id)
+        .bind(address)
+        .bind(label)
+        .bind(detail)
+        .execute(pool)
+        .await;
+    match res {
+        Ok(_) => info!(%address, %label, verified = %detail, "labeled verified token by its own name"),
+        Err(e) => warn!(%address, error = %e, "failed to store token label"),
+    }
+}
+
+/// The stored `name()`/`symbol()` of an address, `(None, None)` when there is no row
+/// or the read fails (the verified name is then written as before).
+async fn stored_raw_name_symbol(
+    pool: &PgPool,
+    chain_id: i64,
+    address: &str,
+) -> (Option<String>, Option<String>) {
+    sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT raw_name, raw_symbol FROM rome_via.contract_labels
+          WHERE chain_id = $1 AND address = $2",
+    )
+    .bind(chain_id)
+    .bind(address)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or((None, None))
+}
+
+/// One pass over the rows that are already `verified` and carry a `symbol()`: a row
+/// whose label is not its token label yet gets the token label, and its old label
+/// (the verified name) as the detail. Idempotent: a healed row matches its token
+/// label and is skipped. The set is the verified rows with a symbol, a handful.
+pub async fn heal_token_first(pool: &PgPool, chain_id: i64) {
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT address, display_label, raw_name, raw_symbol
+           FROM rome_via.contract_labels
+          WHERE chain_id = $1 AND provenance = 'verified'
+            AND COALESCE(btrim(raw_symbol), '') <> ''",
+    )
+    .bind(chain_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(chain_id, error = %e, "token-first heal query failed");
+            return;
+        }
+    };
+    for (address, label, raw_name, raw_symbol) in rows {
+        let Some(verified) = label else { continue };
+        if let Some((token_label, detail)) =
+            own_label_over_verified(&verified, raw_name.as_deref(), raw_symbol.as_deref())
+        {
+            upsert_token_first(pool, chain_id, &address, &token_label, &detail).await;
+        }
+    }
+}
+
 /// Stamp a candidate as checked (not verified this pass) without touching its
 /// label/provenance — no guard needed, this never writes `display_label`.
 async fn stamp_checked(pool: &PgPool, chain_id: i64, address: &str) {
@@ -240,6 +361,7 @@ pub async fn run(
     verifier_url: Option<String>,
     poll_interval: Duration,
     batch_size: i64,
+    token_symbol_over_generic: bool,
 ) -> anyhow::Result<()> {
     let Some(verifier_url) = verifier_url else {
         info!(
@@ -254,7 +376,11 @@ pub async fn run(
         .user_agent("rome-via-enrich/0.1")
         .build()?;
 
-    info!(worker = "verified_labels", %verifier_url, "worker enabled");
+    info!(worker = "verified_labels", %verifier_url, token_symbol_over_generic, "worker enabled");
+
+    if token_symbol_over_generic {
+        heal_token_first(&pool, chain_id).await;
+    }
 
     loop {
         // N1: a failing candidate query must not be silently indistinguishable
@@ -283,7 +409,19 @@ pub async fn run(
         for (address,) in rows {
             match fetch_verify_outcome(&client, &verifier_url, chain_id, &address).await {
                 VerifyOutcome::Verified(name) => {
-                    upsert_verified(&pool, chain_id, &address, &name).await
+                    let token = if token_symbol_over_generic {
+                        let (raw_name, raw_symbol) =
+                            stored_raw_name_symbol(&pool, chain_id, &address).await;
+                        own_label_over_verified(&name, raw_name.as_deref(), raw_symbol.as_deref())
+                    } else {
+                        None
+                    };
+                    match token {
+                        Some((label, detail)) => {
+                            upsert_token_first(&pool, chain_id, &address, &label, &detail).await
+                        }
+                        None => upsert_verified(&pool, chain_id, &address, &name).await,
+                    }
                 }
                 // Definitive "no" — safe to cache with the TTL.
                 VerifyOutcome::NotVerified => stamp_checked(&pool, chain_id, &address).await,
@@ -314,7 +452,7 @@ mod tests {
         let q = verified_candidates_sql();
         assert!(q.contains("has_code = true"), "must require code: {q}");
         assert!(
-            q.contains("provenance NOT IN ('verified', 'registry')"),
+            q.contains("provenance NOT IN ('verified', 'registry', 'proxy')"),
             "must exclude already-curated/verified rows: {q}"
         );
         assert!(q.contains("verified_checked_at"), "must key on staleness: {q}");
@@ -378,6 +516,39 @@ mod tests {
             classify_response(reqwest::StatusCode::OK, "<html>not json</html>"),
             VerifyOutcome::Transient
         );
+    }
+
+    // ── own_label_over_verified ───────────────────────────────────────────────
+
+    /// A Rome wrapper: the generic verified name gives way to its own symbol.
+    #[test]
+    fn token_with_symbol_keeps_its_symbol_over_a_generic_verified_name() {
+        assert_eq!(
+            own_label_over_verified("SPL_ERC20_cached", Some("Rome Wrapped USDC"), Some("wUSDC")),
+            Some(("wUSDC".to_string(), "SPL_ERC20_cached".to_string()))
+        );
+    }
+
+    /// A symbol longer than 16 characters falls back to the name, as the on-chain tier does.
+    #[test]
+    fn token_with_a_long_symbol_uses_its_name() {
+        assert_eq!(
+            own_label_over_verified("Generic", Some("Long Token"), Some("ABCDEFGHIJKLMNOPQRSTU")),
+            Some(("Long Token".to_string(), "Generic".to_string()))
+        );
+    }
+
+    /// No `symbol()`: not a token here, the verified name stays.
+    #[test]
+    fn contract_without_symbol_keeps_the_verified_name() {
+        assert_eq!(own_label_over_verified("LenderV2", Some("Lender"), None), None);
+        assert_eq!(own_label_over_verified("LenderV2", None, Some("  ")), None);
+    }
+
+    /// The token label already is the verified name: nothing to change (heal is idempotent).
+    #[test]
+    fn token_whose_label_is_the_verified_name_is_left_alone() {
+        assert_eq!(own_label_over_verified("USDC", Some("USD Coin"), Some("USDC")), None);
     }
 
     // ── parse_verified_name ──────────────────────────────────────────────

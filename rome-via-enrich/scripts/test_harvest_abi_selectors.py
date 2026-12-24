@@ -9,9 +9,14 @@ from pathlib import Path
 from harvest_abi_selectors import (
     canonical_input_type,
     harvest,
+    is_noise_artifact,
+    iter_abi_files,
     load_abi_entries,
+    main,
+    parse_generated_selectors,
     parse_hand_seed_selectors,
     render_rust,
+    render_rust_extended,
     selector_for,
     signature_for,
 )
@@ -233,6 +238,98 @@ class RenderRustTests(unittest.TestCase):
         )
         self.assertIn("0xdeadbeef", out)
         self.assertIn("zzzLater()", out, "dropped collision candidate must appear in a comment")
+
+def _fn(name, *types):
+    return {"type": "function", "name": name, "inputs": [{"type": t} for t in types]}
+
+
+class ExtendedModeTests(unittest.TestCase):
+    def test_noise_artifacts_are_recognised_by_source_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = {
+                # Hardhat 3 shape: inputSourceName.
+                "hh_prod.json": ({"inputSourceName": "project/contracts/Router.sol", "abi": []}, False),
+                "hh_test.json": ({"inputSourceName": "project/contracts/test/Harness.sol", "abi": []}, True),
+                # Foundry shape: ast.absolutePath.
+                "f_prod.json": ({"ast": {"absolutePath": "src/Router.sol"}, "abi": []}, False),
+                "f_test.json": ({"ast": {"absolutePath": "test/Router.t.sol"}, "abi": []}, True),
+                "f_script.json": ({"ast": {"absolutePath": "script/Deploy.s.sol"}, "abi": []}, True),
+                "f_forge_std.json": ({"ast": {"absolutePath": "lib/forge-std/src/Vm.sol"}, "abi": []}, True),
+                # Foundry shape: metadata.settings.compilationTarget.
+                "f_meta.json": ({"metadata": {"settings": {"compilationTarget": {"src/A.sol": "A"}}}, "abi": []}, False),
+                # No source info: the artifact's own path decides (Foundry puts X.t.sol/ in it).
+                "bare.json": ({"abi": []}, False),
+            }
+            for name, (data, _noise) in cases.items():
+                (root / name).write_text(json.dumps(data))
+            for name, (_data, noise) in cases.items():
+                self.assertEqual(is_noise_artifact(root / name), noise, name)
+
+    def test_foundry_test_directory_is_noise_by_path_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "out" / "Router.t.sol"
+            d.mkdir(parents=True)
+            (d / "RouterTest.json").write_text(json.dumps({"abi": [_fn("setUp")]}))
+            self.assertTrue(is_noise_artifact(d / "RouterTest.json"))
+
+    def test_skip_noise_only_applies_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "A.json").write_text(json.dumps({"inputSourceName": "project/contracts/A.sol", "abi": [_fn("foo")]}))
+            (root / "T.json").write_text(json.dumps({"inputSourceName": "project/contracts/test/T.sol", "abi": [_fn("bar")]}))
+            self.assertEqual([p.name for p in iter_abi_files(root)], ["A.json", "T.json"])
+            self.assertEqual([p.name for p in iter_abi_files(root, skip_noise=True)], ["A.json"])
+            default, _, _ = harvest([root])
+            self.assertEqual(len(default), 2)
+            quiet, _, _ = harvest([root], skip_noise=True)
+            self.assertEqual(list(quiet.values()), ["foo()"])
+
+    def test_parse_generated_selectors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "gen.rs"
+            p.write_text('pub(crate) const G: &[(&str, &str)] = &[\n    ("0xA9059CBB", "transfer(address,uint256)"),\n];\n')
+            self.assertEqual(parse_generated_selectors(p), {"0xa9059cbb"})
+
+    def test_render_extended_uses_its_own_const_and_records_provenance(self):
+        out = render_rust_extended(
+            {"0xb6f10af6": "ensureBridgeAta(bytes32)"}, [], 3, ["rome-protocol/x@abc123"]
+        )
+        self.assertIn("pub(crate) const EXTENDED_SIGNATURES", out)
+        self.assertNotIn("GENERATED_SIGNATURES:", out)
+        self.assertIn("rome-protocol/x@abc123", out)
+        self.assertIn('("0xb6f10af6", "ensureBridgeAta(bytes32)")', out)
+
+    def test_main_extended_leaves_out_selectors_the_older_tables_carry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            art = tmp / "repo" / "out"
+            art.mkdir(parents=True)
+            sigs = ["transfer(address,uint256)", "approve(address,uint256)", "newThing(uint256)"]
+            (art / "X.json").write_text(json.dumps({"abi": [_fn(*self._split(s)) for s in sigs]}))
+            hand = tmp / "method_decoder.rs"
+            hand.write_text('const SEED_SIGNATURES: &[(&str, &str)] = &[\n    ("%s", "transfer(address,uint256)"),\n];\n' % selector_for("transfer(address,uint256)"))
+            gen = tmp / "method_seed_generated.rs"
+            gen.write_text('pub(crate) const GENERATED_SIGNATURES: &[(&str, &str)] = &[\n    ("%s", "approve(address,uint256)"),\n];\n' % selector_for("approve(address,uint256)"))
+            out = tmp / "method_seed_extended.rs"
+            rc = main([
+                "--extended", "--root", str(tmp), "--artifact-dir", "repo/out",
+                "--hand-seed-file", str(hand), "--generated-file", str(gen), "--out", str(out),
+            ])
+            self.assertEqual(rc, 0)
+            text = out.read_text()
+            self.assertIn("newThing(uint256)", text)
+            self.assertNotIn("transfer(address,uint256)", text)
+            self.assertNotIn("approve(address,uint256)", text)
+            # The existing generated table is never rewritten.
+            self.assertIn("approve(address,uint256)", gen.read_text())
+            self.assertIn("GENERATED_SIGNATURES", gen.read_text())
+
+    @staticmethod
+    def _split(sig):
+        name, rest = sig.split("(", 1)
+        types = [t for t in rest.rstrip(")").split(",") if t]
+        return (name, *types)
 
 
 if __name__ == "__main__":

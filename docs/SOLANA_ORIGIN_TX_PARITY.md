@@ -65,6 +65,12 @@ unsigned_tx_hash(sol_signature, instr_idx) = keccak256( sol_signature[64 bytes] 
 - It is **not** `keccak(rlp)` (that distinction is load-bearing — see §4).
 - It is reproducible by all three parties — the submitter, the indexer, and the proxy — from the confirmed Solana signature + instruction index, so everyone agrees on the same hash for the same on-chain event.
 
+> **Sender-bound ids.** With Hercules `solana_v1_sender_bound_id_slot` set, a Solana-wallet
+> external-V1 tx from that slot on is stored under
+> `keccak256("RomeSolanaV1TxId" || keccak256(0x02 || body) || wallet pubkey)` (off by default).
+> The proxy has a matching lookup switch and send switch: see
+> [`../proxy/docs/PROXY.md`](../proxy/docs/PROXY.md) §9.7. Via keys on `tx_hash` as stored.
+
 ---
 
 ## 4. `eth_*` parity — the `receipt_params` keystone (Hercules)

@@ -13,7 +13,7 @@
 //!
 //! **`logs_for` is NOT on the live log-walk path.** Its `eth_getLogs`
 //! queries `[Earliest, Latest]` in one call, and the production proxy caps
-//! `eth_getLogs` at 12,000 blocks (`-32005 block range too wide`), so this
+//! the block range of `eth_getLogs` (`-32005 block range too wide`), so this
 //! path can never complete a real resolver log walk against it. The live
 //! service therefore serves log history from the Hercules source DB via
 //! [`super::hercules_rpc::HerculesResolverRpc`], which delegates only its

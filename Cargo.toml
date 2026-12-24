@@ -115,3 +115,9 @@ branch = "rustls-dep-hell-1-18"
 [patch.crates-io.solana-get-sysvar]
 git = "https://github.com/rome-protocol/solana-get-sysvar"
 branch = "host-sysvar-registry"
+
+# `rome-evm` names mollusk by git revision while `rome-sdk` uses the `../mollusk`
+# sibling. The patch points both at the sibling, so the build links exactly one mollusk.
+# Patches only apply from the top-level workspace, so the SDK's own entry does not reach here.
+[patch."https://github.com/rome-protocol/mollusk"]
+mollusk = { path = "../mollusk" }

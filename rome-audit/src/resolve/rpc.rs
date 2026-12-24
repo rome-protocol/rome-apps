@@ -80,7 +80,7 @@ pub struct MarketParams {
 /// indexed copy is not). LOG-HISTORY reads ([`logs_for`](ResolverRpc::logs_for))
 /// are the exception: the live service serves them from the Hercules source
 /// DB ([`super::hercules_rpc::HerculesResolverRpc`]), because the production
-/// proxy caps `eth_getLogs` at 12,000 blocks (`-32005`) so a `[Earliest,
+/// proxy caps the block range of `eth_getLogs` (`-32005`) so a `[Earliest,
 /// Latest]` walk can never complete — and the proxy's `eth_getLogs` is
 /// itself backed by Hercules' `evm_log` table, so it's the same data with no
 /// range cap (IMPL-PLAN §595 "nothing to re-fetch from RPC"). The pure-RPC

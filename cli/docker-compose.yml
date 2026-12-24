@@ -1,11 +1,12 @@
 # Example services for running the Rome Apps CLI from the published image.
 #
 # Required environment (shell or .env file next to this compose file):
+#   ROME_APPS_IMAGE   image to use, with the release and the network in its tag:
+#                     ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet or :v0.9.0-mainnet
 #   PROGRAM_ID   Rome EVM program address (base58)
 #   CHAIN_ID     rollup chain ID
 #   SOLANA_RPC   Solana JSON-RPC URL
 # Optional:
-#   ROME_APPS_IMAGE   image to use (default romeprotocol/rome-apps:latest)
 #   PROXY_CONFIG      proxy config path inside the container, for the resource commands
 #   KEYPAIR           keypair path inside the container, for the treasury commands
 #
@@ -16,7 +17,7 @@
 #   docker compose -f cli/docker-compose.yml run --rm get_rollups
 
 x-cli: &cli
-  image: ${ROME_APPS_IMAGE:-romeprotocol/rome-apps:latest}
+  image: ${ROME_APPS_IMAGE:?set ROME_APPS_IMAGE to ghcr.io/rome-protocol/rome-apps with a -testnet or -mainnet tag}
   network_mode: host
   # volumes:
   #   - ./cfg:/opt/cfg:ro

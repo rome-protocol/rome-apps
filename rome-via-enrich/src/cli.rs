@@ -42,7 +42,8 @@ pub enum MaintenanceOp {
     },
     /// Flag existing oracle-keeper crossings (cross_vm_seams.is_oracle) on this chain —
     /// the opt-in replacement for the retired auto-migration 0235 (keeps other chains
-    /// forward-only). Idempotent; keyed on the shared ORACLE_SELECTORS. Dry-run unless --apply.
+    /// forward-only). Idempotent; keyed on the shared oracle set (with the config's `atlas_book_oracle`, also
+    /// the AtlasBook update(bytes4[])). Dry-run unless --apply.
     BackfillOracleFlag {
         #[clap(long)]
         apply: bool,

@@ -1,0 +1,125 @@
+# PostgreSQL, migrations, Hercules and the proxy of one Rome chain.
+# Before "up": create .env, render config/ and put the payer keys in keys/ (see README.md).
+name: rome-chain
+
+# The tag names the release and the network build: <version>-testnet or <version>-mainnet.
+x-image: &image ghcr.io/rome-protocol/rome-apps:${ROME_APPS_VERSION:?set ROME_APPS_VERSION in .env}-${ROME_APPS_NETWORK:?set ROME_APPS_NETWORK in .env to testnet or mainnet}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "200m"
+    max-file: "5"
+
+# Bind mounts use the long form, so that a missing source is an error. The short form
+# ("./file:/path") makes Docker create a directory there, owned by root.
+x-proxy-config: &proxy-config
+  type: bind
+  source: ./config/proxy-config.yml
+  target: /opt/proxy-config.yml
+  read_only: true
+  bind: {create_host_path: false}
+x-keys: &keys
+  type: bind
+  source: ./keys
+  target: /keys
+  read_only: true
+  bind: {create_host_path: false}
+
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rome
+      POSTGRES_DB: rome
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U rome -d rome"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    logging: *logging
+    # No published port: only the services below reach the database.
+
+  migrate:
+    image: *image
+    environment:
+      SERVICE_NAME: apply_migrations
+      DATABASE_URL: postgres://rome:${POSTGRES_PASSWORD}@postgres:5432/rome
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *logging
+
+  hercules:
+    image: *image
+    restart: unless-stopped
+    user: "${KEYS_UID:-1000}:${KEYS_GID:-1000}"
+    environment:
+      SERVICE_NAME: hercules
+      HERCULES_CONFIG: /opt/hercules-config.yml
+      LOG_FILTER: ${LOG_FILTER:-info}
+      ENABLE_OTEL_METRICS: ${ENABLE_OTEL_METRICS:-false}
+      ENABLE_OTEL_TRACING: ${ENABLE_OTEL_TRACING:-false}
+      OTLP_RECEIVER_URL: ${OTLP_RECEIVER_URL:-}
+    volumes:
+      - type: bind
+        source: ./config/hercules-config.yml
+        target: /opt/hercules-config.yml
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    logging: *logging
+    # No published port: the admin RPC has methods that write.
+
+  proxy:
+    image: *image
+    restart: unless-stopped
+    user: "${KEYS_UID:-1000}:${KEYS_GID:-1000}"
+    environment:
+      SERVICE_NAME: proxy
+      PROXY_CONFIG: /opt/proxy-config.yml
+      LOG_FILTER: ${LOG_FILTER:-info}
+      ENABLE_OTEL_METRICS: ${ENABLE_OTEL_METRICS:-false}
+      ENABLE_OTEL_TRACING: ${ENABLE_OTEL_TRACING:-false}
+      OTLP_RECEIVER_URL: ${OTLP_RECEIVER_URL:-}
+    volumes:
+      - *proxy-config
+      - *keys
+    ports:
+      - "${RPC_BIND:-127.0.0.1}:9090:9090"   # JSON-RPC and WebSocket
+      - "127.0.0.1:9091:9091"                # /metrics and /healthz, host only
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9091/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      hercules:
+        condition: service_started
+    logging: *logging
+
+  # Admin commands: docker compose run --rm cli -p <PROGRAM_ID> -u <RPC_URL> get-rollups
+  cli:
+    image: *image
+    profiles: [tools]
+    user: "${KEYS_UID:-1000}:${KEYS_GID:-1000}"
+    entrypoint: ["./cli"]
+    volumes:
+      - *proxy-config
+      - *keys
+
+volumes:
+  pgdata:

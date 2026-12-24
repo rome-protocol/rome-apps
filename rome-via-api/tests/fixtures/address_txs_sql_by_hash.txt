@@ -1,0 +1,62 @@
+WITH hit AS MATERIALIZED (
+                  SELECT tx_hash FROM rome_via.evm_tx
+                   WHERE chain_id = $1 AND from_addr = $2
+                  UNION
+                  SELECT tx_hash FROM rome_via.evm_tx
+                   WHERE chain_id = $1 AND to_addr = $2
+                  UNION
+                  SELECT tx_hash FROM rome_via.evm_tx_result
+                   WHERE chain_id = $1
+                     AND lower((tx_result -> 'gas_report') ->> 'gas_recipient') = $2
+              ),
+              page AS MATERIALIZED (
+                  SELECT ebt.tx_hash, ebt.slot_number, ebt.slot_block_idx, ebt.tx_idx
+                    FROM hit
+                    JOIN rome_via.eth_block_txs ebt
+                      ON ebt.tx_hash = hit.tx_hash AND ebt.chain_id = $1
+                   WHERE (ebt.slot_number < $4 OR (ebt.slot_number = $4 AND ebt.tx_idx < $5))
+                   ORDER BY ebt.slot_number DESC, ebt.tx_idx DESC
+                   LIMIT $3
+              )
+         SELECT tx.tx_hash,
+                COALESCE(tx.from_addr, tx.from_address) AS from_addr,
+                tx.to_addr,
+                COALESCE(tx.value_wei::TEXT, '0') AS value_wei,
+                COALESCE(tx.method_id, '0x')      AS method_id,
+                COALESCE(ms.signature, tx.method_id, '0x') AS method_decoded,
+                tx.gas_limit,
+                tx.tx_type_byte,
+                tx.input_len,
+                r.tx_result,
+                ccc.rome_tx_type                  AS cross_chain_type,
+                ccc.solana_legs                   AS solana_legs_json,
+                -- CPI target: calldata primary for program id (deterministic,
+                -- supersedes the cross_chain log-scraper's plumbing-filter blind
+                -- spot); ccc primary for label/instruction (broader coverage today).
+                COALESCE(tx.cpi_program_calldata, ccc.cpi_program)             AS cpi_program,
+                COALESCE(ccc.cpi_program_label, tx.cpi_program_label_calldata) AS cpi_program_label,
+                COALESCE(ccc.cpi_instruction, tx.cpi_instruction_calldata)     AS cpi_instruction,
+                page.slot_number                  AS slot_number,
+                page.tx_idx                       AS tx_idx,
+                b.params_number                   AS block_number,
+                b.params_block_timestamp::TEXT    AS block_ts,
+                COALESCE(tx.origination, 'ecdsa') AS origination,
+                tx.solana_signer,
+                cl.display_label                  AS to_label,
+                cl.display_label_detail           AS to_label_detail
+         FROM page
+         JOIN rome_via.evm_tx tx
+             ON tx.tx_hash = page.tx_hash AND tx.chain_id = $1
+         LEFT JOIN rome_via.evm_tx_result r
+             ON r.tx_hash = page.tx_hash AND r.chain_id = $1
+         LEFT JOIN rome_via.eth_block b
+             ON b.slot_number = page.slot_number
+             AND b.slot_block_idx = page.slot_block_idx
+             AND b.chain_id = $1
+         LEFT JOIN rome_via.method_signatures ms
+             ON ms.selector = tx.method_id
+         LEFT JOIN rome_via.cross_chain_correlations ccc
+             ON ccc.tx_hash = page.tx_hash AND ccc.chain_id = $1
+         LEFT JOIN rome_via.contract_labels cl
+             ON cl.chain_id = $1 AND cl.address = tx.to_addr
+         ORDER BY page.slot_number DESC, page.tx_idx DESC

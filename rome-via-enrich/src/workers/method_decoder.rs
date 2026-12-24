@@ -6,6 +6,8 @@
 /// logged and skipped, never stall the worker. When a selector has multiple
 /// signatures registered in 4byte (common: legit + later collision-bait spam),
 /// the lowest-id (oldest) entry wins — see `fetch_fourbyte` for rationale.
+/// With `[features] method_openchain_fallback` on, a selector 4byte has no answer for
+/// is asked of openchain once per batch (see `classify_openchain` for the acceptance rule).
 use sqlx::PgPool;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -13,6 +15,12 @@ use tracing::{debug, info, warn};
 #[path = "method_seed_generated.rs"]
 mod method_seed_generated;
 use method_seed_generated::GENERATED_SIGNATURES;
+
+// Selectors for contracts Rome shipped after `GENERATED_SIGNATURES` was built.
+// Seeded only when the `extended_method_seed` feature switch is on.
+#[path = "method_seed_extended.rs"]
+mod method_seed_extended;
+use method_seed_extended::EXTENDED_SIGNATURES;
 
 // ERC-20 / ERC-721 and Rome-specific method selectors seeded on startup.
 // Canonical seed table — selectors that the decoder worker won't find on
@@ -182,8 +190,72 @@ fn seed_rows() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     SEED_SIGNATURES.iter().chain(GENERATED_SIGNATURES.iter())
 }
 
-pub async fn seed_static(pool: &PgPool) -> anyhow::Result<()> {
-    for (selector, signature) in seed_rows() {
+/// The rows of `EXTENDED_SIGNATURES` that are new: any selector `SEED_SIGNATURES`
+/// or `GENERATED_SIGNATURES` already carries is dropped, so on a collision the
+/// existing entry wins. The harvester already leaves such selectors out; this
+/// keeps that true if the table is ever regenerated or edited carelessly.
+fn extended_only_rows() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    rows_not_in(EXTENDED_SIGNATURES, &[SEED_SIGNATURES, GENERATED_SIGNATURES])
+}
+
+/// The rows of `candidates` whose selector is in none of the `existing` tables.
+/// Pulled out of `extended_only_rows` so the collision rule can be tested with
+/// small tables.
+fn rows_not_in(
+    candidates: &'static [(&'static str, &'static str)],
+    existing: &[&[(&'static str, &'static str)]],
+) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    let known: std::collections::HashSet<&str> = existing
+        .iter()
+        .flat_map(|table| table.iter().map(|(selector, _)| *selector))
+        .collect();
+    candidates
+        .iter()
+        .filter(move |(selector, _)| !known.contains(selector))
+}
+
+/// `seed_rows()` plus the new `EXTENDED_SIGNATURES` rows, for the
+/// `extended_method_seed` switch. The existing rows come first and unchanged.
+fn seed_rows_extended() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    seed_rows().chain(extended_only_rows())
+}
+
+/// The AtlasBook keeper row, seeded only with `atlas_book_oracle` on so the tx renders
+/// "Oracle refresh" instead of a bare selector.
+const ATLAS_SEED: &[(&str, &str)] = &[(
+    rome_via_classify::ATLAS_UPDATE_SELECTOR,
+    rome_via_classify::ATLAS_UPDATE_SIGNATURE,
+)];
+
+/// The exact rows `seed_static_with` upserts for the two switches. Off/off is `seed_rows()`.
+fn rows_for(extended: bool, atlas: bool) -> Vec<&'static (&'static str, &'static str)> {
+    let base: Vec<_> = if extended {
+        seed_rows_extended().collect()
+    } else {
+        seed_rows().collect()
+    };
+    let atlas_rows = rows_not_in(ATLAS_SEED, &[SEED_SIGNATURES, GENERATED_SIGNATURES, EXTENDED_SIGNATURES]);
+    if atlas {
+        base.into_iter().chain(atlas_rows).collect()
+    } else {
+        base
+    }
+}
+
+/// [`seed_static_with`] with `atlas_book_oracle` off.
+pub async fn seed_static(pool: &PgPool, extended: bool) -> anyhow::Result<()> {
+    seed_static_with(pool, extended, false).await
+}
+
+/// Seed the static selector tables into `method_signatures`.
+///
+/// `extended` is the `extended_method_seed` switch. Off, this seeds exactly
+/// what it always did (`SEED_SIGNATURES` and `GENERATED_SIGNATURES`). On, it
+/// also seeds the new rows of `EXTENDED_SIGNATURES`. `atlas` is `atlas_book_oracle`:
+/// on, it also seeds `0xb316a698 update(bytes4[])`.
+pub async fn seed_static_with(pool: &PgPool, extended: bool, atlas: bool) -> anyhow::Result<()> {
+    let rows = rows_for(extended, atlas);
+    for (selector, signature) in rows {
         sqlx::query(
             "INSERT INTO rome_via.method_signatures (selector, signature, source)
              VALUES ($1, $2, 'seed')
@@ -199,6 +271,9 @@ pub async fn seed_static(pool: &PgPool) -> anyhow::Result<()> {
     info!(
         hand_seed = SEED_SIGNATURES.len(),
         generated_seed = GENERATED_SIGNATURES.len(),
+        extended_seed = if extended { extended_only_rows().count() } else { 0 },
+        extended,
+        atlas,
         "seeded static method signatures (upsert)"
     );
     Ok(())
@@ -324,10 +399,29 @@ INSERT INTO rome_via.method_signatures (selector, signature, source, added_at)
          added_at  = NOW()
    WHERE method_signatures.source = '4byte'";
 
+/// Upsert for a selector openchain named. Fills only a raw 4byte placeholder
+/// (`signature = selector`), never a named, `seed` or `manual` row, so a name
+/// already shown never changes. A resolved row is skipped by
+/// `unknown_selectors_sql` at any age.
+pub const UPSERT_OPENCHAIN_SQL: &str = "\
+INSERT INTO rome_via.method_signatures (selector, signature, source, added_at)
+ VALUES ($1, $2, 'openchain', NOW())
+ ON CONFLICT (selector) DO UPDATE
+     SET signature = EXCLUDED.signature,
+         source    = EXCLUDED.source,
+         added_at  = NOW()
+   WHERE method_signatures.signature = method_signatures.selector
+     AND method_signatures.source = '4byte'";
+
+const OPENCHAIN_LOOKUP_URL: &str = "https://api.openchain.xyz/signature-database/v1/lookup";
+/// Selectors per openchain request (a 150-selector batch is accepted; stay well under).
+const OPENCHAIN_MAX_PER_REQUEST: usize = 100;
+
 pub async fn run(
     pool: PgPool,
     chain_id: i64,
     fourbyte_enabled: bool,
+    openchain_fallback: bool,
     poll_interval: Duration,
     batch_size: i64,
 ) -> anyhow::Result<()> {
@@ -365,6 +459,9 @@ pub async fn run(
             debug!(count = unknown_count, "resolving unknown method selectors");
         }
 
+        // With the openchain switch on, a clean 4byte miss waits here for one batched lookup.
+        let mut fourbyte_misses: Vec<String> = Vec::new();
+
         for (selector,) in rows {
             if !fourbyte_enabled {
                 // Insert a placeholder so we don't keep re-querying.
@@ -396,6 +493,7 @@ pub async fn run(
                         .await;
                     debug!(%selector, %signature, "resolved via 4byte.directory");
                 }
+                Ok(None) if openchain_fallback => fourbyte_misses.push(selector),
                 Ok(None) => {
                     // Genuine miss (200 with empty results) — record the raw selector
                     // so the API shows "0xdeadbeef" rather than an inscrutable
@@ -416,6 +514,10 @@ pub async fn run(
             }
         }
 
+        if !fourbyte_misses.is_empty() {
+            resolve_via_openchain(&pool, &client, &fourbyte_misses).await;
+        }
+
         // Update cursor (last_processed = max block seen, keyed by worker name).
         // For method_decoder we track processed count rather than a slot cursor.
         let _ = sqlx::query(
@@ -432,6 +534,148 @@ pub async fn run(
 
         tokio::time::sleep(poll_interval).await;
     }
+}
+
+/// Ask openchain about selectors 4byte could not name. A selector it names is stored as
+/// `openchain`; any other outcome (no answer, an error, a rejected name) writes the raw
+/// placeholder 4byte would have written, so the 30-day recheck works as before.
+async fn resolve_via_openchain(pool: &PgPool, client: &reqwest::Client, selectors: &[String]) {
+    for batch in openchain_batches(selectors) {
+        let resolved = match fetch_openchain(client, batch).await {
+            Ok(map) => map,
+            Err(e) => {
+                warn!(count = batch.len(), error = %e, "openchain lookup failed, keeping raw selectors");
+                Default::default()
+            }
+        };
+        for selector in batch {
+            match resolved.get(selector) {
+                Some(name) => {
+                    let _ = sqlx::query(UPSERT_OPENCHAIN_SQL)
+                        .bind(selector)
+                        .bind(name)
+                        .execute(pool)
+                        .await;
+                    debug!(%selector, %name, "resolved via openchain");
+                }
+                None => {
+                    let _ = sqlx::query(UPSERT_RAW_PLACEHOLDER_SQL)
+                        .bind(selector)
+                        .bind(selector)
+                        .execute(pool)
+                        .await;
+                }
+            }
+        }
+        // One request per batch; keep the same 2 req/s ceiling as 4byte.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn openchain_batches(selectors: &[String]) -> Vec<&[String]> {
+    selectors.chunks(OPENCHAIN_MAX_PER_REQUEST).collect()
+}
+
+fn openchain_url(selectors: &[String]) -> String {
+    format!("{OPENCHAIN_LOOKUP_URL}?function={}", selectors.join(","))
+}
+
+async fn fetch_openchain(
+    client: &reqwest::Client,
+    selectors: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let resp = client.get(openchain_url(selectors)).send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    classify_openchain(status, &body, selectors)
+}
+
+/// Map an openchain response to `selector -> name` for the selectors it names. A selector
+/// is named only when exactly one candidate passes `openchain_name_shape_ok` and hashes to
+/// the selector AND is marked `hasVerifiedContract`: the database is open-submission, and
+/// a colliding spam name (`0x18cbafe5` also returns `join_tg_invmru_haha_617eab6(...)`) is
+/// unverified. A non-2xx, `ok:false` or unparseable body is an `Err`, never a miss.
+fn classify_openchain(
+    status: reqwest::StatusCode,
+    body: &str,
+    selectors: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    use std::collections::HashMap;
+
+    if !status.is_success() {
+        anyhow::bail!("openchain returned HTTP {status}");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Response {
+        ok: bool,
+        result: Option<ResponseResult>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ResponseResult {
+        function: HashMap<String, Option<Vec<Candidate>>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Candidate {
+        name: String,
+        #[serde(rename = "hasVerifiedContract", default)]
+        has_verified_contract: bool,
+    }
+
+    let parsed: Response = serde_json::from_str(body)?;
+    if !parsed.ok {
+        anyhow::bail!("openchain returned ok=false");
+    }
+    let Some(result) = parsed.result else {
+        anyhow::bail!("openchain response has no result");
+    };
+    let by_selector: HashMap<String, Option<Vec<Candidate>>> = result
+        .function
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+
+    let mut out = HashMap::new();
+    for selector in selectors {
+        let Some(Some(candidates)) = by_selector.get(&selector.to_ascii_lowercase()) else {
+            continue;
+        };
+        let mut verified = candidates
+            .iter()
+            .filter(|c| openchain_name_shape_ok(&c.name) && selector_of(&c.name) == *selector)
+            .filter(|c| c.has_verified_contract);
+        if let (Some(only), None) = (verified.next(), verified.next()) {
+            out.insert(selector.clone(), only.name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `0x` + first four keccak bytes of the signature, lowercase (the form stored in `evm_tx`).
+fn selector_of(signature: &str) -> String {
+    format!("0x{}", hex_lower(&ethers::utils::keccak256(signature.as_bytes())[..4]))
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A plausible ABI signature: ASCII, at most 512 bytes, `identifier(...)` with no control
+/// characters. Keeps odd submissions out of a column the UI renders.
+pub(crate) fn openchain_name_shape_ok(name: &str) -> bool {
+    if !name.is_ascii() || name.len() > 512 || name.chars().any(|c| c.is_ascii_control()) {
+        return false;
+    }
+    let Some((ident, rest)) = name.split_once('(') else {
+        return false;
+    };
+    let mut chars = ident.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$');
+    first_ok
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && rest.ends_with(')')
 }
 
 /// Query 4byte.directory for a hex selector. Returns the **oldest** sane
@@ -496,7 +740,7 @@ fn classify_fourbyte(status: reqwest::StatusCode, body: &str) -> anyhow::Result<
 /// filter. ASCII-only and length-capped — keeps DB rows clean against
 /// occasional malformed submissions, but does not try to detect spam by
 /// content; the id-ordering does that.
-fn pick_oldest_sane(items: impl IntoIterator<Item = (i64, String)>) -> Option<String> {
+pub(crate) fn pick_oldest_sane(items: impl IntoIterator<Item = (i64, String)>) -> Option<String> {
     items
         .into_iter()
         .filter(|(_, s)| s.is_ascii() && s.len() <= 512)
@@ -667,6 +911,152 @@ mod tests {
         assert!(rows.contains(&&("0xa9059cbb", "transfer(address,uint256)")));
     }
 
+    // ── ATLAS_SEED: the `atlas_book_oracle` switch ──────────────────────────
+
+    #[test]
+    fn atlas_seed_is_the_keccak_of_its_signature() {
+        use sha3::{Digest, Keccak256};
+        for (sel, sig) in ATLAS_SEED {
+            let hash = Keccak256::digest(sig.as_bytes());
+            assert_eq!(&format!("0x{}", hex_lower(&hash[..4])), sel, "{sig}");
+        }
+        assert_eq!(ATLAS_SEED, &[("0xb316a698", "update(bytes4[])")]);
+    }
+
+    #[test]
+    fn atlas_row_is_seeded_only_with_the_switch_on() {
+        let row = &("0xb316a698", "update(bytes4[])");
+        for extended in [false, true] {
+            assert!(!rows_for(extended, false).contains(&row), "off: not seeded (extended={extended})");
+            assert!(rows_for(extended, true).contains(&row), "on: seeded (extended={extended})");
+        }
+    }
+
+    #[test]
+    fn switch_off_seeds_exactly_todays_rows() {
+        assert_eq!(rows_for(false, false), seed_rows().collect::<Vec<_>>());
+        assert_eq!(rows_for(true, false), seed_rows_extended().collect::<Vec<_>>());
+        let on = rows_for(false, true);
+        assert_eq!(&on[..on.len() - 1], &rows_for(false, false)[..], "on only appends the Atlas row");
+        assert_eq!(on.len(), rows_for(false, false).len() + 1);
+    }
+
+    // ── EXTENDED_SIGNATURES: the `extended_method_seed` switch ─────────────
+
+    #[test]
+    fn extended_signatures_non_empty_and_well_formed() {
+        assert!(!EXTENDED_SIGNATURES.is_empty());
+        for (sel, sig) in EXTENDED_SIGNATURES {
+            assert!(sel.starts_with("0x") && sel.len() == 10, "bad selector {sel}");
+            assert!(sig.contains('(') && sig.ends_with(')') || sig.contains(")("), "bad signature {sig}");
+            assert_eq!(sel, &sel.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn extended_signatures_have_no_duplicate_selectors() {
+        let mut seen = std::collections::HashSet::new();
+        for (sel, _) in EXTENDED_SIGNATURES {
+            assert!(seen.insert(sel), "duplicate selector in EXTENDED_SIGNATURES: {sel}");
+        }
+    }
+
+    #[test]
+    fn extended_signatures_dont_overlap_the_older_tables() {
+        for (sel, _) in EXTENDED_SIGNATURES {
+            assert!(
+                SEED_SIGNATURES.iter().all(|(s, _)| s != sel),
+                "{sel} is in both SEED_SIGNATURES and EXTENDED_SIGNATURES"
+            );
+            assert!(
+                GENERATED_SIGNATURES.iter().all(|(s, _)| s != sel),
+                "{sel} is in both GENERATED_SIGNATURES and EXTENDED_SIGNATURES"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_signatures_match_keccak256() {
+        use sha3::{Digest, Keccak256};
+        for (sel, sig) in EXTENDED_SIGNATURES {
+            let hash = Keccak256::digest(sig.as_bytes());
+            let computed = format!("0x{}", hex_lower(&hash[..4]));
+            assert_eq!(&computed, sel, "selector mismatch for {sig}");
+        }
+    }
+
+    // Nine selectors of the router, bridge, price book and token contracts that the switch adds.
+    const TARGETS: &[(&str, &str)] = &[
+        ("0x5e348ee3", "swap(bytes32,bool,uint64,uint64,uint128,bytes32[])"),
+        ("0x894a8020", "registerPool(bytes32,bytes32[5])"),
+        ("0xa3f265c6", "unregisterPool(bytes32)"),
+        ("0xa4eed2ad", "registerFeed(bytes32,bytes32,uint256,string,uint256)"),
+        ("0xb6f10af6", "ensureBridgeAta(bytes32)"),
+        ("0x8723889e", "setMessageRents(uint64,uint64)"),
+        ("0x30244243", "bridgeOutToSolanaWithHookAccounts(bytes32,uint256,(bytes32,bool,bool)[])"),
+        ("0x5de3e601", "transferWithHookAccounts(address,uint256,(bytes32,bool,bool)[])"),
+        ("0xe74b981b", "setFeeRecipient(address)"),
+    ];
+
+    #[test]
+    fn switch_off_seeds_none_of_the_extended_selectors() {
+        let rows: Vec<&(&str, &str)> = seed_rows().collect();
+        for (sel, _) in EXTENDED_SIGNATURES {
+            assert!(
+                rows.iter().all(|(s, _)| s != sel),
+                "switch off must not seed extended selector {sel}"
+            );
+        }
+        // And the off rows are exactly the two older tables, in order.
+        assert_eq!(
+            rows.len(),
+            SEED_SIGNATURES.len() + GENERATED_SIGNATURES.len()
+        );
+    }
+
+    #[test]
+    fn switch_on_seeds_the_target_selectors() {
+        let rows: Vec<&(&str, &str)> = seed_rows_extended().collect();
+        for target in TARGETS {
+            assert!(rows.contains(&target), "switch on must seed {target:?}");
+        }
+    }
+
+    #[test]
+    fn switch_on_keeps_every_existing_row_first_and_unchanged() {
+        let off: Vec<&(&str, &str)> = seed_rows().collect();
+        let on: Vec<&(&str, &str)> = seed_rows_extended().collect();
+        assert!(on.len() > off.len());
+        assert_eq!(&on[..off.len()], &off[..]);
+        // Selectors stay unique across everything that would be seeded.
+        let mut seen = std::collections::HashSet::new();
+        for (sel, _) in &on {
+            assert!(seen.insert(*sel), "selector {sel} would be seeded twice");
+        }
+    }
+
+    #[test]
+    fn collision_existing_entry_wins() {
+        // A candidate that reuses a selector from an older table is dropped,
+        // whatever signature it carries; a new selector comes through.
+        static OLD_HAND: &[(&str, &str)] = &[("0xaaaaaaaa", "handTyped()")];
+        static OLD_GEN: &[(&str, &str)] = &[("0xbbbbbbbb", "harvested()")];
+        static CANDIDATES: &[(&str, &str)] = &[
+            ("0xaaaaaaaa", "differentName()"),
+            ("0xbbbbbbbb", "alsoDifferent()"),
+            ("0xcccccccc", "brandNew()"),
+        ];
+        let kept: Vec<_> = rows_not_in(CANDIDATES, &[OLD_HAND, OLD_GEN]).collect();
+        assert_eq!(kept, vec![&("0xcccccccc", "brandNew()")]);
+    }
+
+    #[test]
+    fn extended_only_rows_equals_the_whole_extended_table_today() {
+        // The harvester already leaves out selectors the older tables carry, so
+        // the runtime filter drops nothing from the committed table.
+        assert_eq!(extended_only_rows().count(), EXTENDED_SIGNATURES.len());
+    }
+
     #[test]
     fn transfer_selector_present() {
         let transfer = SEED_SIGNATURES
@@ -800,5 +1190,226 @@ mod tests {
         let status = reqwest::StatusCode::OK;
         let result = classify_fourbyte(status, "not json");
         assert!(result.is_err(), "unparseable 200 body must be Err, not a silent miss");
+    }
+
+    // ── openchain fallback ───────────────────────────────────────────────
+
+    const SWAP: &str = "swapExactTokensForETH(uint256,uint256,address[],address,uint256)";
+    const SPAM: &str = "join_tg_invmru_haha_617eab6(address,uint256,bool)";
+    const SWAP_SEL: &str = "0x18cbafe5";
+
+    fn sel_of(name: &str) -> String {
+        use sha3::{Digest, Keccak256};
+        let h = Keccak256::digest(name.as_bytes());
+        format!("0x{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+    }
+
+    fn oc(
+        selectors: &[&str],
+        body: &str,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let sels: Vec<String> = selectors.iter().map(|s| s.to_string()).collect();
+        classify_openchain(reqwest::StatusCode::OK, body, &sels)
+    }
+
+    fn oc_body(sel: &str, entries: &[(&str, bool)]) -> String {
+        let list: Vec<String> = entries
+            .iter()
+            .map(|(n, v)| format!(r#"{{"name":{n:?},"filtered":false,"hasVerifiedContract":{v}}}"#))
+            .collect();
+        format!(
+            r#"{{"ok":true,"result":{{"function":{{"{sel}":[{}]}},"event":{{}}}}}}"#,
+            list.join(",")
+        )
+    }
+
+    #[test]
+    fn test_selector_constants_are_right() {
+        assert_eq!(sel_of(SWAP), SWAP_SEL);
+        assert_eq!(
+            sel_of(SPAM),
+            SWAP_SEL,
+            "the spam name must be a real collision"
+        );
+    }
+
+    #[test]
+    fn openchain_one_verified_entry_resolves() {
+        let got = oc(&[SWAP_SEL], &oc_body(SWAP_SEL, &[(SWAP, true)])).unwrap();
+        assert_eq!(got.get(SWAP_SEL).map(String::as_str), Some(SWAP));
+    }
+
+    #[test]
+    fn openchain_unverified_only_is_a_miss() {
+        let got = oc(&[SWAP_SEL], &oc_body(SWAP_SEL, &[(SWAP, false)])).unwrap();
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn openchain_collision_spam_is_skipped_when_one_entry_is_verified() {
+        let got = oc(
+            &[SWAP_SEL],
+            &oc_body(SWAP_SEL, &[(SPAM, false), (SWAP, true)]),
+        )
+        .unwrap();
+        assert_eq!(got.get(SWAP_SEL).map(String::as_str), Some(SWAP));
+    }
+
+    #[test]
+    fn openchain_two_verified_candidates_is_a_miss() {
+        let got = oc(
+            &[SWAP_SEL],
+            &oc_body(SWAP_SEL, &[(SPAM, true), (SWAP, true)]),
+        )
+        .unwrap();
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn openchain_null_and_missing_and_empty_are_misses() {
+        let null = r#"{"ok":true,"result":{"function":{"0x18cbafe5":null},"event":{}}}"#;
+        assert!(oc(&[SWAP_SEL], null).unwrap().is_empty());
+        let empty = r#"{"ok":true,"result":{"function":{"0x18cbafe5":[]},"event":{}}}"#;
+        assert!(oc(&[SWAP_SEL], empty).unwrap().is_empty());
+        let absent = r#"{"ok":true,"result":{"function":{},"event":{}}}"#;
+        assert!(oc(&[SWAP_SEL], absent).unwrap().is_empty());
+    }
+
+    #[test]
+    fn openchain_missing_verified_flag_counts_as_unverified() {
+        let body = format!(
+            r#"{{"ok":true,"result":{{"function":{{"{SWAP_SEL}":[{{"name":{SWAP:?}}}]}}}}}}"#
+        );
+        assert!(oc(&[SWAP_SEL], &body).unwrap().is_empty());
+    }
+
+    #[test]
+    fn openchain_failures_are_errors_not_misses() {
+        let sels = vec![SWAP_SEL.to_string()];
+        let ok_body = oc_body(SWAP_SEL, &[(SWAP, true)]);
+        for code in [403u16, 429, 500, 502, 503] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            assert!(
+                classify_openchain(status, &ok_body, &sels).is_err(),
+                "status {code}"
+            );
+        }
+        let not_ok = r#"{"ok":false,"error":"boom"}"#;
+        assert!(oc(&[SWAP_SEL], not_ok).is_err());
+        assert!(oc(&[SWAP_SEL], "not json").is_err());
+        assert!(
+            oc(&[SWAP_SEL], r#"{"ok":true,"result":{}}"#).is_err(),
+            "no function map"
+        );
+    }
+
+    #[test]
+    fn openchain_name_must_hash_to_the_selector() {
+        // A verified entry whose name belongs to a different selector is rejected.
+        let got = oc(&["0xdeadbeef"], &oc_body("0xdeadbeef", &[(SWAP, true)])).unwrap();
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn openchain_rejected_names_do_not_count_as_candidates() {
+        // The non-ASCII name does not hash to the selector, so the keccak check drops it
+        // before the one-verified rule; the shape rule is covered by
+        // `openchain_name_shape_rules`.
+        let bad = "swap\u{e9}(uint256)";
+        let got = oc(
+            &[SWAP_SEL],
+            &oc_body(SWAP_SEL, &[(bad, true), (SWAP, true)]),
+        )
+        .unwrap();
+        assert_eq!(got.get(SWAP_SEL).map(String::as_str), Some(SWAP));
+    }
+
+    #[test]
+    fn openchain_name_shape_rules() {
+        for ok in [
+            "transfer(address,uint256)",
+            "a()",
+            "_x$1(uint256[],(address,bool)[])",
+            SWAP,
+        ] {
+            assert!(openchain_name_shape_ok(ok), "{ok}");
+        }
+        let at_limit = format!("f({})", "a".repeat(509));
+        assert_eq!(at_limit.len(), 512);
+        assert!(openchain_name_shape_ok(&at_limit));
+        let over = format!("f({})", "a".repeat(510));
+        for bad in [
+            "",
+            "()",
+            "(a)",
+            "1abc()",
+            "no_parens",
+            "foo(",
+            "foo)",
+            "foo(a)x",
+            "sp ace(uint256)",
+            "swap\u{e9}(uint256)",
+            "foo(a\nb)",
+            over.as_str(),
+        ] {
+            assert!(!openchain_name_shape_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn openchain_batch_resolves_only_the_selectors_that_qualify() {
+        let a = sel_of("transfer(address,uint256)");
+        let b = "0xdeadbeef";
+        let body = format!(
+            r#"{{"ok":true,"result":{{"function":{{"{a}":[{{"name":"transfer(address,uint256)","hasVerifiedContract":true}}],"{b}":null}}}}}}"#
+        );
+        let got = oc(&[&a, b], &body).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got.get(&a).map(String::as_str),
+            Some("transfer(address,uint256)")
+        );
+    }
+
+    #[test]
+    fn openchain_lookup_is_batched_at_most_100_per_request() {
+        let sels: Vec<String> = (0..250).map(|i| format!("0x{i:08x}")).collect();
+        let batches = openchain_batches(&sels);
+        assert_eq!(
+            batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
+            vec![100, 100, 50]
+        );
+        let url = openchain_url(batches[2]);
+        assert!(
+            url.starts_with("https://api.openchain.xyz/signature-database/v1/lookup?function=0x")
+        );
+        assert_eq!(url.matches(',').count(), 49);
+        assert!(
+            !url.contains("filter"),
+            "default filter behaviour is kept: {url}"
+        );
+        assert!(openchain_batches(&[]).is_empty());
+    }
+
+    /// With the switch off the 4byte path is what it was: these two consts are the
+    /// SQL the miss and hit paths run, and the new switch does not touch them.
+    #[test]
+    fn existing_fourbyte_sql_is_unchanged() {
+        assert_eq!(
+            UPSERT_RESOLVED_SQL,
+            "INSERT INTO rome_via.method_signatures (selector, signature, source)\n VALUES ($1, $2, '4byte')\n ON CONFLICT (selector) DO UPDATE\n     SET signature = EXCLUDED.signature,\n         source    = EXCLUDED.source,\n         added_at  = NOW()\n   WHERE method_signatures.source = '4byte'"
+        );
+        assert_eq!(
+            UPSERT_RAW_PLACEHOLDER_SQL,
+            "INSERT INTO rome_via.method_signatures (selector, signature, source, added_at)\n VALUES ($1, $2, '4byte', NOW())\n ON CONFLICT (selector) DO UPDATE\n     SET signature = EXCLUDED.signature,\n         source    = EXCLUDED.source,\n         added_at  = NOW()\n   WHERE method_signatures.source = '4byte'"
+        );
+    }
+
+    #[test]
+    fn openchain_upsert_replaces_only_a_raw_fourbyte_placeholder() {
+        assert!(UPSERT_OPENCHAIN_SQL.contains("'openchain'"));
+        assert!(UPSERT_OPENCHAIN_SQL
+            .contains("method_signatures.signature = method_signatures.selector"));
+        assert!(UPSERT_OPENCHAIN_SQL.contains("method_signatures.source = '4byte'"));
     }
 }

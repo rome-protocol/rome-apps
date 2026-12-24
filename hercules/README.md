@@ -101,9 +101,9 @@ Provider URLs are redacted in logs, so API keys in query strings are not leaked.
 | `block_parser.parse_mode` | `single_state`: all Rome EVM transactions in a Solana block go into one EVM block. |
 | `block_producer.type` | `single_state`. Must match the parse mode. |
 
-Recent `rome-sdk` revisions also provide a slot-aligned single-state variant, where the EVM
-block number equals the Solana slot (one block per slot, empty blocks for empty slots).
-It is intended for new chains only. See the `rome-sdk` indexer documentation for that mode.
+`parse_mode: single_state_slot_aligned` is a single-state variant where the EVM block number
+equals the Solana slot (one block per slot, empty blocks for empty slots). It is intended for
+new chains only; a running chain is never renumbered.
 
 ### Example
 
@@ -136,9 +136,35 @@ rollup_indexer:
   block_parser:
     chain_id: 1001
     parse_mode: single_state
+    # per_instruction_tx_result: false   # optional settings, all off by default; see below
   block_producer:
     type: single_state
 ```
+
+### Optional indexer settings
+
+All are off or unset by default, except `storage.connection.statement_timeout_sec` (60 s). They
+are implemented in `rome-sdk`; what each does, the migrations it needs and how to turn it on
+are in
+[`rome-sdk/docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md`](https://github.com/rome-protocol/rome-sdk/blob/main/docs/PROXY_STORAGE_AND_PRICE_SETTINGS.md).
+
+| Key | What it does |
+|---|---|
+| `storage.pg_reads_off_workers` | Runs Postgres reads on the blocking pool. |
+| `storage.connection.statement_timeout_sec` | Server-side limit on one query (default 60 s, `0`: none). |
+| `storage.one_leg_per_evm_tx` | Writes an `evm_tx_sol_tx` row for every EVM transaction of a Solana transaction. If the explorer is run too, see section 1.8 of the SDK document first. |
+| `storage.clean_from_slot_removes_logs_and_legs` | The cleanup of a slot range also deletes its log and Solana-signature rows. |
+| `block_loader.index_head_slot`, `rollup_indexer.index_head_slot` | Index through the newest slot. Set both. |
+| `block_loader.finalize_interval_ms` | Runs the finalized update at least this often. |
+| `block_loader.finalize_after_recheck` | Rechecks a finalizing slot before marking it Finalized. |
+| `block_loader.refetch_truncated_logs` | Fetches a transaction with a cut log once more before storing it. |
+| `rollup_indexer.reorg_cursor_never_forward` | A reorg event never moves the parser cursor forward. |
+| `rollup_indexer.block_parser.per_instruction_tx_result` | Each EVM transaction of a shared Solana transaction takes its own instruction's events. |
+| `rollup_indexer.block_parser.index_cpi_rome_calls`, `block_loader.index_cpi_rome_calls` | Indexes Rome calls made by CPI. Set both to the same value; needs `per_instruction_tx_result`. |
+| `rollup_indexer.block_parser.rome_program_logs_only` | Counts a `Program data:` line only when the Rome program wrote it. Recommended on. |
+| `rollup_indexer.block_parser.reject_truncated_logs` | Does not index an instruction whose log was cut. Recommended on. |
+| `rollup_indexer.block_parser.settle_deposit_synthesis` | Stores a deposit transaction for each inbound bridge settlement. |
+| `rollup_indexer.block_parser.solana_v1_sender_bound_id_slot` | Sender-bound ids of Solana-wallet transactions from this slot on. The same value on every indexer and in the proxies. |
 
 ### Database migrations
 

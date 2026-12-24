@@ -1,8 +1,10 @@
 mod call_request;
 mod eth;
+mod pre_ix;
 mod rome;
 
 pub use call_request::CallRequest;
+pub use pre_ix::{PreInstructionOpts, PreIxSet};
 
 use {
     crate::error::Result,
@@ -159,11 +161,19 @@ pub trait Rome {
     /// call by explicit `from` (no signature) — set `call.from` to the synthetic
     /// EVM address — and returns the Solana accounts the call touches, so the
     /// client can assemble the DoTxUnsigned tx and submit it to Solana directly.
+    ///
+    /// Optional third param `opts`: `{ "preInstructions": [{ programId, keys:
+    /// [{ pubkey, isSigner, isWritable }], data (base64) }] }` — Solana
+    /// instructions that run before the call in the same transaction. Absent
+    /// (or empty) = the call alone, as before. Needs `emulate_pre_instructions`.
+    /// Optional `opts.profile` (string) names a configured pre-instruction
+    /// profile; without it the call's `to` selects one, else the built-in default.
     #[method(name = "rome_emulateCallAccounts")]
     async fn emulate_call_accounts(
         &self,
         call: CallRequest,
         payer: B58Pubkey,
+        opts: Option<PreInstructionOpts>,
     ) -> Result<Vec<AccountMetaB58>>;
 
     #[method(name = "rome_emulateTx")]
@@ -208,7 +218,8 @@ pub trait Rome {
     /// `msg.sender` is derived from `solana_pubkey`.
     ///
     /// Routes to `RomeEVMClient::send_transaction_ed25519`. Returns the EVM
-    /// tx hash (`keccak256(rlp)`) after Solana confirmation.
+    /// tx id the SDK returns after Solana confirmation: `keccak256(rlp)` today,
+    /// the sender-bound id once `solana_v1_sender_bound_id` is in force.
     #[method(name = "rome_sendUnsignedTransaction")]
     async fn rome_send_unsigned_transaction(
         &self,
@@ -247,6 +258,7 @@ pub trait Rome {
         &self,
         solana_pubkey: B58Pubkey,
         amount: U256,
+        opts: Option<PreInstructionOpts>,
     ) -> Result<DepositV1Plan>;
 
     /// Broadcast a wallet-signed V1 execution plan. Each message remains paid

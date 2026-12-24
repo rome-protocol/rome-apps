@@ -1,8 +1,10 @@
-# syntax=docker/dockerfile:1.4
+# syntax=docker/dockerfile:1.4@sha256:9ba7531bd80fb0a858632727cf7a112fbfd19b17e94c4e84ced81e24ef1a0dbc
 
-FROM romeprotocol/agave-validator:v4.0.0-rc.1 AS solana
+# The build context is the parent folder of the sibling checkouts (see the Docker
+# section of README.md). linux/amd64 only.
 
-FROM rust:1.93-slim-trixie AS base
+# Same compiler version as rust-toolchain.toml; change both together.
+FROM rust:1.93.1-slim-trixie@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956 AS base
 
 RUN apt-get update -qq && \
     apt-get upgrade -y -qq && \
@@ -12,12 +14,27 @@ RUN apt-get update -qq && \
     curl protobuf-compiler cmake libudev-dev git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
+# The Solana CLI, from the release archive of Anza, which maintains the Agave
+# client. The version is the one the on-chain program is built with (rome-evm
+# Cargo.toml, [workspace.metadata.cli]). The checksum is the SHA-256 that GitHub
+# lists for the release asset; change both together.
+FROM base AS solana
+ARG SOLANA_VERSION=v4.3.0
+ARG SOLANA_SHA256=c97289a8abb1d0efb497d8b5cb285baabd9b7f8ea6647f5d145c5dc8ff3611e8
+
+RUN test "$(dpkg --print-architecture)" = amd64 || { echo "this image builds for linux/amd64 only" >&2; exit 1; } && \
+    curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o /tmp/solana.tar.bz2 \
+      "https://github.com/anza-xyz/agave/releases/download/${SOLANA_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2" && \
+    echo "${SOLANA_SHA256}  /tmp/solana.tar.bz2" | sha256sum -c - && \
+    mkdir -p /out && \
+    tar -xjf /tmp/solana.tar.bz2 -C /out --no-same-owner --strip-components=2 solana-release/bin/solana
+
 FROM base AS builder
 ARG FEATURE
 
 COPY ./rome-evm /opt/rome-evm
 COPY ./rome-sdk /opt/rome-sdk
-# rome-sdk path-depends on ../mollusk (rome-sdk #475); it must sit beside it.
+# rome-sdk depends on ../mollusk by path, so mollusk must sit beside it.
 COPY ./mollusk /opt/mollusk
 COPY ./rome-apps /opt/rome-apps
 
@@ -50,7 +67,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM base AS runtime
 
-COPY --from=solana /opt/agave/bin/solana /usr/bin/solana
+COPY --from=solana /out/solana /usr/bin/solana
 COPY --from=builder /usr/local/cargo/bin/diesel /opt
 COPY --from=builder /out/proxy /opt/
 COPY --from=builder /out/cli /opt/

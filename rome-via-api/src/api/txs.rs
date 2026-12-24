@@ -15,15 +15,16 @@ use axum::{
 };
 use serde::Deserialize;
 use sqlx::Row;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    api::models::{DecodedTransfer, Page, SolanaLeg, Tx, TxHookExecution, TxLog, TxStatus, TxType},
+    api::models::{CpiDetail, DecodedTransfer, Page, SolanaLeg, Tx, TxHookExecution, TxLog, TxStatus, TxType},
     classify::{classify, ClassifyInput},
     cursor::{decode, encode, TxCursor},
     error::AppError,
     state::AppState,
 };
-use rome_via_classify::{revert_reason, ORACLE_SELECTORS};
+use rome_via_classify::revert_reason;
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
@@ -186,7 +187,7 @@ async fn rows_to_txs(state: &AppState, chain_id: i64, rows: Vec<RawRow>) -> Vec<
         hook_map.entry(tx_hash).or_default().push(exec);
     }
 
-    let items: Vec<Tx> = rows
+    let mut items: Vec<Tx> = rows
         .into_iter()
         .map(|r| {
             let status = derive_status(r.tx_result_json.as_ref());
@@ -228,6 +229,7 @@ async fn rows_to_txs(state: &AppState, chain_id: i64, rows: Vec<RawRow>) -> Vec<
                 solana_leg_count: solana_legs.len(),
                 logs: logs_json,
                 input_len: r.input_len,
+                atlas_oracle: state.features.atlas_book_oracle,
             });
             Tx {
                 hash: r.tx_hash,
@@ -255,6 +257,7 @@ async fn rows_to_txs(state: &AppState, chain_id: i64, rows: Vec<RawRow>) -> Vec<
                 solana_signer: r.solana_signer,
                 to_label: r.to_label,
                 to_label_detail: r.to_label_detail,
+                to_app_name: None,
                 // Decoded transfers are populated on the detail endpoint only.
                 transfers: Vec::new(),
                 // Settling Solana signature is detail-endpoint-only (the list
@@ -263,13 +266,17 @@ async fn rows_to_txs(state: &AppState, chain_id: i64, rows: Vec<RawRow>) -> Vec<
                 cpi_program: r.cpi_program,
                 cpi_program_label: r.cpi_program_label,
                 cpi_instruction: r.cpi_instruction,
+                cpi_detail: None,
                 contract_address,
                 input_len: r.input_len,
                 // Revert reason is detail-endpoint-only, like `logs`/`transfers`.
                 revert_reason: None,
+                nonce: None,
+                tx_index: None,
             }
         })
         .collect();
+    crate::api::names::attach_to_app_names(state, &mut items).await;
     items
 }
 
@@ -343,6 +350,7 @@ pub async fn list_txs(
     // Validate filters before hitting the DB.
     validate_origination(params.origination.as_deref())?;
     validate_include_oracle(params.include_oracle.as_deref())?;
+    let origination_clause = origination_clause(params.origination.as_deref());
 
     let raw_rows = sqlx::query(
         &format!(
@@ -351,9 +359,9 @@ pub async fn list_txs(
           AND (ebt.slot_number < $2 OR (ebt.slot_number = $2 AND ebt.tx_idx < $3))
           AND ($4::BIGINT IS NULL OR eb.params_number = $4)
           AND ($5::VARCHAR IS NULL OR COALESCE(et.from_addr, et.from_address) ILIKE $5)
-          AND ($6::VARCHAR IS NULL OR COALESCE(et.origination,'ecdsa') = $6)
+          {origination_clause}
           -- Oracle de-noise: when include_oracle='false', drop every keeper refresh
-          -- (ORACLE_SELECTORS: legacy refresh() + PriceBook refreshAll()). NULL-safe —
+          -- (oracle_selectors: refresh(), refreshAll(), Atlas update(bytes4[]) when on). NULL-safe —
           -- a tx with no method_id (plain value transfer) is kept, not dropped.
           AND ($8::VARCHAR IS DISTINCT FROM 'false' OR NOT COALESCE(et.method_id = ANY($9), false))
         ORDER BY ebt.slot_number DESC, ebt.tx_idx DESC
@@ -369,7 +377,7 @@ pub async fn list_txs(
     .bind(params.origination.clone())
     .bind(limit + 1)
     .bind(params.include_oracle.clone())
-    .bind(ORACLE_SELECTORS)
+    .bind(state.features.oracle_selectors())
     .fetch_all(&state.db)
     .await?;
 
@@ -513,6 +521,14 @@ pub async fn get_tx_internal(state: &AppState, hash: &str) -> Result<Tx, AppErro
     // mirroring `logs`. Keyed by (chain_id, tx_hash); lane-agnostic.
     let transfers = fetch_decoded_transfers(&state.db, chain_id, hash).await;
 
+    // CPI detail (call tree + token movements) — detail endpoint only, and only
+    // with `[features] cpi_detail_enabled`; off leaves the field absent.
+    let cpi_detail = if state.cpi_detail_enabled {
+        fetch_cpi_detail(&state.db, chain_id, hash, &state.verified_tokens).await
+    } else {
+        None
+    };
+
     // Extract per-tx fee fields from tx_result.gas_report JSONB.
     let (gas_used, gas_price, gas_recipient, priority_fee, base) =
         extract_gas_report(tx_result_json.as_ref());
@@ -543,9 +559,10 @@ pub async fn get_tx_internal(state: &AppState, hash: &str) -> Result<Tx, AppErro
         solana_leg_count: solana_legs.len(),
         logs: logs_json,
         input_len,
+        atlas_oracle: state.features.atlas_book_oracle,
     });
 
-    Ok(Tx {
+    let mut tx = Tx {
         hash: r.try_get("tx_hash").unwrap_or_else(|_| hash.to_string()),
         status,
         tx_type,
@@ -574,6 +591,7 @@ pub async fn get_tx_internal(state: &AppState, hash: &str) -> Result<Tx, AppErro
         solana_signer: r.try_get::<Option<String>, _>("solana_signer").ok().flatten(),
         to_label: r.try_get::<Option<String>, _>("to_label").ok().flatten(),
         to_label_detail: r.try_get::<Option<String>, _>("to_label_detail").ok().flatten(),
+        to_app_name: None,
         transfers,
         solana_settlement_sig: r
             .try_get::<Option<String>, _>("solana_settlement_sig")
@@ -582,10 +600,19 @@ pub async fn get_tx_internal(state: &AppState, hash: &str) -> Result<Tx, AppErro
         cpi_program: r.try_get::<Option<String>, _>("cpi_program").ok().flatten(),
         cpi_program_label: r.try_get::<Option<String>, _>("cpi_program_label").ok().flatten(),
         cpi_instruction: r.try_get::<Option<String>, _>("cpi_instruction").ok().flatten(),
+        cpi_detail,
         contract_address,
         input_len,
         revert_reason: revert_reason(tx_result_json.as_ref()),
-    })
+        nonce: if state.features.tx_nonce_position { nonce } else { None },
+        tx_index: if state.features.tx_nonce_position {
+            r.try_get("tx_idx").ok().flatten()
+        } else {
+            None
+        },
+    };
+    crate::api::names::attach_to_app_names(state, std::slice::from_mut(&mut tx)).await;
+    Ok(tx)
 }
 
 /// Fetch decoded ERC-20 token movements for a tx from `rome_via.token_transfers`,
@@ -650,6 +677,127 @@ async fn fetch_decoded_transfers(
             })
         })
         .collect()
+}
+
+/// Read `cross_chain_correlations.cpi_detail` for a tx and join token symbols
+/// from `token_metadata` by mint (the registry-verified wrapper's, else the lowest
+/// address's). `verified` is the chain's registry token set (config `verified_tokens`,
+/// lowercase). Best-effort like the other detail extras: a
+/// missing row, a NULL column or a query error yields `None` (the field is then
+/// absent) rather than failing the response. Only called with the switch on.
+pub async fn fetch_cpi_detail(
+    db: &sqlx::PgPool,
+    chain_id: i64,
+    tx_hash: &str,
+    verified: &HashSet<String>,
+) -> Option<CpiDetail> {
+    let stored: Option<serde_json::Value> = match sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT cpi_detail FROM rome_via.cross_chain_correlations
+         WHERE chain_id = $1 AND tx_hash = $2",
+    )
+    .bind(chain_id)
+    .bind(tx_hash)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(v) => v.flatten(),
+        Err(e) => {
+            tracing::warn!(chain_id, tx_hash, error = %e, "failed to fetch cpi_detail");
+            return None;
+        }
+    };
+    let stored = stored?;
+    let mints: Vec<String> = stored
+        .get("tokenMovements")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.get("mint").and_then(|x| x.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut symbols: HashMap<String, String> = HashMap::new();
+    if !mints.is_empty() {
+        // Every wrapper of these mints that has a symbol, with whether the registry curates it
+        // (listed in `verified_tokens`, or a registry-provenance label); [`pick_mint_symbols`]
+        // chooses one per mint.
+        let rows = sqlx::query(
+            "SELECT tm.mint, tm.address, tm.symbol, COALESCE(cl.provenance = 'registry', false) AS registry
+             FROM rome_via.token_metadata tm
+             LEFT JOIN rome_via.contract_labels cl
+                    ON cl.chain_id = tm.chain_id AND cl.address = tm.address
+             WHERE tm.chain_id = $1 AND tm.mint = ANY($2) AND tm.symbol IS NOT NULL",
+        )
+        .bind(chain_id)
+        .bind(&mints)
+        .fetch_all(db)
+        .await;
+        match rows {
+            Ok(rows) => {
+                let wrappers = rows.into_iter().filter_map(|r| {
+                    let address = r.try_get::<String, _>("address").ok()?;
+                    let registry = verified.contains(&address.to_ascii_lowercase())
+                        || r.try_get::<bool, _>("registry").unwrap_or(false);
+                    Some(MintWrapper {
+                        mint: r.try_get::<Option<String>, _>("mint").ok().flatten()?,
+                        address,
+                        symbol: r.try_get::<Option<String>, _>("symbol").ok().flatten()?,
+                        registry,
+                    })
+                });
+                symbols = pick_mint_symbols(wrappers);
+            }
+            Err(e) => {
+                tracing::warn!(chain_id, tx_hash, error = %e, "failed to fetch cpi_detail symbols");
+            }
+        }
+    }
+    cpi_detail_from_stored(&stored, &symbols)
+}
+
+/// One wrapper token of a Solana mint, as read from `token_metadata`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MintWrapper {
+    pub mint: String,
+    pub address: String,
+    pub symbol: String,
+    /// The registry curates this wrapper: it is in the chain's verified token set, or its
+    /// `contract_labels` row has `provenance = 'registry'`.
+    pub registry: bool,
+}
+
+/// One symbol per mint. Several wrappers can share a mint (a factory wrapper next to the
+/// registry one), so the pick must not depend on row order: the registry-verified wrapper
+/// first, else the lowest address.
+pub(crate) fn pick_mint_symbols(
+    wrappers: impl IntoIterator<Item = MintWrapper>,
+) -> HashMap<String, String> {
+    let mut best: HashMap<String, MintWrapper> = HashMap::new();
+    for w in wrappers {
+        let better = match best.get(&w.mint) {
+            None => true,
+            Some(cur) => (!w.registry, &w.address) < (!cur.registry, &cur.address),
+        };
+        if better {
+            best.insert(w.mint.clone(), w);
+        }
+    }
+    best.into_iter().map(|(mint, w)| (mint, w.symbol)).collect()
+}
+
+/// Turn the stored `cpi_detail` JSON into the API shape: symbols by mint and the
+/// display amount (`delta` shifted by `decimals`). `None` when the stored value
+/// does not parse.
+pub(crate) fn cpi_detail_from_stored(
+    stored: &serde_json::Value,
+    symbols: &HashMap<String, String>,
+) -> Option<CpiDetail> {
+    let mut detail: CpiDetail = serde_json::from_value(stored.clone()).ok()?;
+    for m in &mut detail.token_movements {
+        m.symbol = symbols.get(&m.mint).cloned();
+        m.delta_display = format_amount(&m.delta, i16::from(m.decimals));
+    }
+    Some(detail)
 }
 
 /// Shift a raw base-unit integer string by `decimals` decimal places to produce
@@ -1064,6 +1212,21 @@ pub(crate) fn validate_origination(o: Option<&str>) -> Result<(), AppError> {
     }
 }
 
+/// The `origination` predicate of the tx feed. `$6` is the same bound value either way (it keeps
+/// the parameter typed); a given value becomes a literal on the column itself (`origination` is
+/// NOT NULL, so this equals the old `COALESCE(origination,'ecdsa') = $6`). A prepared statement
+/// with `$6` in the predicate cannot use the partial index `idx_rv_evm_tx_origination` once
+/// Postgres switches to a generic plan, and a value with no or few rows then walks the whole
+/// `eth_block_txs` index (minutes on a 60M-row chain). Only the validated names are inlined.
+pub(crate) fn origination_clause(o: Option<&str>) -> String {
+    match o {
+        Some(v @ ("ecdsa" | "solana_unsigned" | "solana_ed25519")) => {
+            format!("AND $6::VARCHAR IS NOT NULL AND et.origination = '{v}'")
+        }
+        _ => "AND $6::VARCHAR IS NULL".to_string(),
+    }
+}
+
 /// Validate the `include_oracle` query param: `None`, `"true"`, or `"false"`.
 pub(crate) fn validate_include_oracle(b: Option<&str>) -> Result<(), AppError> {
     match b {
@@ -1227,6 +1390,17 @@ mod origination_tests {
     #[test]
     fn validate_origination_accepts_none() {
         assert!(validate_origination(None).is_ok());
+    }
+
+    #[test]
+    fn origination_clause_filters_on_the_column_with_a_literal() {
+        assert_eq!(origination_clause(None), "AND $6::VARCHAR IS NULL");
+        assert_eq!(
+            origination_clause(Some("solana_ed25519")),
+            "AND $6::VARCHAR IS NOT NULL AND et.origination = 'solana_ed25519'"
+        );
+        // An unvalidated value is never inlined (validate_origination rejects it first).
+        assert_eq!(origination_clause(Some("x' OR 1=1 --")), "AND $6::VARCHAR IS NULL");
     }
 
     #[test]
@@ -1455,5 +1629,107 @@ mod cross_vm_tests {
         assert!(validate_include_oracle(Some("yes")).is_err());
         assert!(validate_include_oracle(Some("true")).is_ok());
         assert!(validate_include_oracle(None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cpi_detail_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Stored `cross_chain_correlations.cpi_detail` of the Rubicon Kamino deposit
+    /// (Solana leg 39RhdG…q4pJ), as the enrich worker writes it.
+    fn stored_kamino() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "solSignature": "39RhdG…q4pJ",
+            "calls": [
+                {"depth": 1, "program": "RomePq9X3iAoTr813HR7uRarafFDUJty6GdiEceYpzX", "instruction": "Atomic transaction"},
+                {"depth": 2, "program": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD", "label": "kaminoLend", "instruction": "DepositReserveLiquidity"},
+                {"depth": 3, "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "label": "SPL-Token", "instruction": "TransferChecked"},
+                {"depth": 3, "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "label": "SPL-Token", "instruction": "MintTo"},
+                {"depth": 2, "program": "11111111111111111111111111111111", "label": "System", "instruction": "Transfer"}
+            ],
+            "tokenMovements": [
+                {"tokenAccount": "acct-cToken", "owner": "DUXAdpcXVreEFR9K14CuF8e2fxLpGbxbmsinSx6cGC3Z", "mint": "B8V6WVjPxW1UGwVDfxH2d2r8SyT4cqn7dQRK6XneVa7D", "decimals": 6, "delta": "9147599"},
+                {"tokenAccount": "acct-vault", "owner": "9DrvZvyWh1HuAoZxvYWMvkf2XCzryCpGgHqrMjyDWpmo", "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "decimals": 6, "delta": "11067064"},
+                {"tokenAccount": "acct-rome-usdc", "owner": "DUXAdpcXVreEFR9K14CuF8e2fxLpGbxbmsinSx6cGC3Z", "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "decimals": 6, "delta": "-11067064"}
+            ]
+        })
+    }
+
+    fn wrapper(mint: &str, address: &str, symbol: &str, registry: bool) -> MintWrapper {
+        MintWrapper {
+            mint: mint.to_string(),
+            address: address.to_string(),
+            symbol: symbol.to_string(),
+            registry,
+        }
+    }
+
+    #[test]
+    fn two_wrappers_on_one_mint_prefer_the_registry_verified_one_in_any_order() {
+        // The registry wrapper has the HIGHER address: the old "lowest address" pick chose cv2wUSDC.
+        let registry = wrapper("USDC", "0xbb", "wUSDC", true);
+        let factory = wrapper("USDC", "0xaa", "cv2wUSDC", false);
+        for rows in [
+            vec![registry.clone(), factory.clone()],
+            vec![factory.clone(), registry.clone()],
+        ] {
+            assert_eq!(pick_mint_symbols(rows).get("USDC").map(String::as_str), Some("wUSDC"));
+        }
+    }
+
+    #[test]
+    fn without_a_registry_wrapper_the_lowest_address_wins_in_any_order() {
+        let hi = wrapper("USDC", "0xbb", "wUSDCl0", false);
+        let lo = wrapper("USDC", "0xaa", "cv2wUSDC", false);
+        for rows in [vec![hi.clone(), lo.clone()], vec![lo.clone(), hi.clone()]] {
+            assert_eq!(pick_mint_symbols(rows).get("USDC").map(String::as_str), Some("cv2wUSDC"));
+        }
+        // Two registry wrappers fall back to the lowest address between them.
+        let rows = vec![wrapper("M", "0xcc", "B", true), wrapper("M", "0xaa", "A", true)];
+        assert_eq!(pick_mint_symbols(rows).get("M").map(String::as_str), Some("A"));
+    }
+
+    #[test]
+    fn symbols_are_picked_per_mint_independently() {
+        let m = pick_mint_symbols(vec![
+            wrapper("USDC", "0xbb", "wUSDC", true),
+            wrapper("USDC", "0xaa", "cv2wUSDC", false),
+            wrapper("SOL", "0xdd", "wSOL", false),
+        ]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["USDC"], "wUSDC");
+        assert_eq!(m["SOL"], "wSOL");
+    }
+
+    #[test]
+    fn stored_detail_gets_symbols_and_display_amounts() {
+        let symbols: HashMap<String, String> =
+            [("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_string(), "USDC".to_string())].into();
+        let d = cpi_detail_from_stored(&stored_kamino(), &symbols).expect("parses");
+        assert_eq!(d.calls.len(), 5);
+        assert_eq!(d.calls[1].label.as_deref(), Some("kaminoLend"));
+        let m: Vec<(Option<&str>, &str, &str)> = d
+            .token_movements
+            .iter()
+            .map(|t| (t.symbol.as_deref(), t.delta.as_str(), t.delta_display.as_str()))
+            .collect();
+        assert_eq!(
+            m,
+            vec![
+                // A mint with no Rome wrapper gets no symbol.
+                (None, "9147599", "9.147599"),
+                (Some("USDC"), "11067064", "11.067064"),
+                (Some("USDC"), "-11067064", "-11.067064"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unparseable_stored_detail_is_dropped_not_an_error() {
+        assert!(cpi_detail_from_stored(&json!({"version": 1}), &HashMap::new()).is_none());
+        assert!(cpi_detail_from_stored(&json!("x"), &HashMap::new()).is_none());
     }
 }

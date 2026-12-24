@@ -903,27 +903,34 @@ async fn apply_pair(
 /// outside the trailing recheck window; run this ONCE there (e.g. hadrian) to flag that
 /// backlog. Other chains — including mainnet — stay forward-only by simply not running
 /// it, which is why this is a maintenance op and not a migration. Idempotent (only flips
-/// currently-unflagged rows) and keyed on the shared `ORACLE_SELECTORS`, so it covers
-/// every keeper selector (legacy `refresh()` + PriceBook `refreshAll()`). Dry-run unless `apply`.
-pub async fn backfill_oracle_flag(pool: &PgPool, chain_id: i64, apply: bool) -> anyhow::Result<()> {
+/// currently-unflagged rows) and keyed on the shared oracle set, so it covers every keeper
+/// selector (legacy `refresh()` + PriceBook `refreshAll()`, and the AtlasBook `update(bytes4[])`
+/// when `atlas` = `[features] atlas_book_oracle` of the loaded config). Dry-run unless `apply`.
+pub async fn backfill_oracle_flag(
+    pool: &PgPool,
+    chain_id: i64,
+    apply: bool,
+    atlas: bool,
+) -> anyhow::Result<()> {
+    let selectors = rome_via_classify::oracle_selectors(atlas);
     let pending: i64 = sqlx::query_scalar(oracle_flag_count_query())
         .bind(chain_id)
-        .bind(rome_via_classify::ORACLE_SELECTORS)
+        .bind(selectors)
         .fetch_one(pool)
         .await?;
     if !apply {
         info!(
-            chain_id, pending,
+            chain_id, pending, atlas,
             "backfill_oracle_flag: DRY-RUN — keeper crossings that would be flagged is_oracle (0 = nothing to do; forward-only chains stay here)"
         );
         return Ok(());
     }
     let res = sqlx::query(oracle_flag_update_query())
         .bind(chain_id)
-        .bind(rome_via_classify::ORACLE_SELECTORS)
+        .bind(selectors)
         .execute(pool)
         .await?;
-    info!(chain_id, pending, flagged = res.rows_affected(), "backfill_oracle_flag: APPLY done");
+    info!(chain_id, pending, flagged = res.rows_affected(), atlas, "backfill_oracle_flag: APPLY done");
     Ok(())
 }
 
@@ -957,6 +964,13 @@ mod backfill_balances_tests {
     use super::*;
 
     // ── backfill_oracle_flag queries ──
+    #[test]
+    fn backfill_oracle_set_follows_atlas_book_oracle() {
+        assert_eq!(rome_via_classify::oracle_selectors(false), rome_via_classify::ORACLE_SELECTORS);
+        assert!(!rome_via_classify::oracle_selectors(false).contains(&"0xb316a698"));
+        assert!(rome_via_classify::oracle_selectors(true).contains(&"0xb316a698"));
+    }
+
 
     #[test]
     fn oracle_flag_queries_target_unflagged_keeper_crossings() {

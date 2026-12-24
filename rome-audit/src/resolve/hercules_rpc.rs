@@ -5,7 +5,7 @@
 //!
 //! **Why the split.** The resolver's log walks would otherwise issue one
 //! `eth_getLogs` over `[Earliest, Latest]` (`live_rpc::EthersResolverRpc::
-//! logs_for`), and the production proxy caps `eth_getLogs` at 12,000 blocks
+//! logs_for`), and the production proxy caps the block range of `eth_getLogs`
 //! → `-32005 block range too wide`, so the resolver's first pass never
 //! completes a real log walk. The proxy's `eth_getLogs` is itself backed by
 //! Hercules' `evm_log` table — the same data this crate already holds a

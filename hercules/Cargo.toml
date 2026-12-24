@@ -41,3 +41,5 @@ solana-commitment-config = { workspace = true }
 rome-sdk = { workspace = true, default-features = false }
 rome-obs = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }

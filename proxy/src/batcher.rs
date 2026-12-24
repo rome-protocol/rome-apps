@@ -105,8 +105,10 @@ impl Batcher {
             .send(Job { rlp, reply })
             .await
             .map_err(|_| ApiError::Custom("batcher channel closed".to_string()))?;
-        rx.await
-            .map_err(|_| ApiError::Custom("batcher dropped the request".to_string()))?
+        rx.await.map_err(|_| {
+            crate::metrics::count_batcher_dropped_request();
+            ApiError::Custom("batcher dropped the request".to_string())
+        })?
     }
 }
 
@@ -143,12 +145,52 @@ async fn collect_group(
     Some(group)
 }
 
+/// Keeps the live-lane gauge honest: counts the lane in on creation and out on
+/// drop, whichever way the loop ends.
+struct LaneGauge;
+impl LaneGauge {
+    fn new() -> Self {
+        crate::metrics::batcher_packer_started();
+        Self
+    }
+}
+impl Drop for LaneGauge {
+    fn drop(&mut self) {
+        crate::metrics::batcher_packer_stopped();
+    }
+}
+
+/// Run one group's `submit_group` in its own task so a panic inside it (for
+/// example an emulation RPC failure) surfaces as a `JoinError` here instead of
+/// unwinding the packer lane. A panic yields one error per input. Some of the group's txs may already be on
+/// chain, so the message says the outcome is unknown rather than "failed".
+async fn submit_group_guarded(backend: &Arc<dyn BatchBackend>, rlps: Vec<Bytes>) -> Vec<Result<TxHash>> {
+    let n = rlps.len();
+    let backend = backend.clone();
+    match tokio::spawn(async move { backend.submit_group(rlps).await }).await {
+        Ok(results) => results,
+        Err(e) => {
+            let msg = if e.is_panic() {
+                crate::metrics::count_batcher_packer_panic();
+                // Never log the panic payload: it can carry an upstream RPC URL or key.
+                tracing::error!(group_size = n, "batch submit panicked; group answered with outcome-unknown error");
+                "batch submit outcome unknown (internal error); check the receipt or resend the same signed tx"
+            } else {
+                tracing::error!(group_size = n, "batch submit task cancelled; group answered with outcome-unknown error");
+                "batch submit outcome unknown (task cancelled); check the receipt or resend the same signed tx"
+            };
+            (0..n).map(|_| Err(ApiError::Custom(msg.to_string()))).collect()
+        }
+    }
+}
+
 async fn packer_loop(
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     backend: Arc<dyn BatchBackend>,
     max: usize,
     fill_timeout: Duration,
 ) {
+    let _lane = LaneGauge::new();
     loop {
         // Collect the next group under the lock, then drop the lock before the
         // slow submit so sibling lanes can collect + confirm in parallel.
@@ -160,7 +202,7 @@ async fn packer_loop(
             }
         };
         let rlps: Vec<Bytes> = group.iter().map(|j| j.rlp.clone()).collect();
-        let results = backend.submit_group(rlps).await;
+        let results = submit_group_guarded(&backend, rlps).await;
         let mut results = results.into_iter();
         for job in group {
             let res = results
@@ -207,6 +249,145 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    /// PANICS on any group holding an rlp whose first byte is 0xEE (stands in
+    /// for an emulation RPC failure behind a handler `expect`); others get
+    /// `Ok(keccak)`.
+    struct PanicOnPoisonBackend;
+    #[async_trait]
+    impl BatchBackend for PanicOnPoisonBackend {
+        async fn submit_group(&self, rlps: Vec<Bytes>) -> Vec<Result<TxHash>> {
+            if rlps.iter().any(|r| r.first() == Some(&0xEE)) {
+                panic!("error to get code: RpcClientError 503 Service Temporarily Unavailable");
+            }
+            rlps.iter().map(|r| Ok(hash_of(r))).collect()
+        }
+    }
+
+    fn poison() -> Bytes {
+        Bytes::from(vec![0xEEu8; 16])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_group_answers_err_not_dropped() {
+        let batcher = Batcher::new(Arc::new(PanicOnPoisonBackend), 4, 1, 0, 1024);
+        let got = batcher.submit(poison()).await;
+        match got {
+            Err(ApiError::Custom(m)) => {
+                assert!(m.contains("outcome unknown"), "outcome-unknown error, got: {m}");
+                assert!(!m.contains("dropped"), "must not be the dropped-request error");
+            }
+            other => panic!("expected Err(Custom), got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_job_in_a_panicked_group_gets_err() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingPanic {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl BatchBackend for CountingPanic {
+            async fn submit_group(&self, _rlps: Vec<Bytes>) -> Vec<Result<TxHash>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                panic!("boom");
+            }
+        }
+        // Deterministic grouping: queue three jobs BEFORE the lane starts, so
+        // its first collect_group drains all of them as one group.
+        let (tx, rx) = mpsc::channel(8);
+        let mut replies = Vec::new();
+        for i in 0..3u8 {
+            let (reply, r) = oneshot::channel();
+            tx.send(Job { rlp: rlp(i), reply }).await.unwrap();
+            replies.push(r);
+        }
+        drop(tx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn BatchBackend> = Arc::new(CountingPanic { calls: calls.clone() });
+        packer_loop(Arc::new(Mutex::new(rx)), backend, 4, Duration::ZERO).await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the three jobs formed one group");
+        for r in replies {
+            match r.await.expect("reply must be sent, not dropped") {
+                Err(ApiError::Custom(m)) => assert!(m.contains("outcome unknown"), "got: {m}"),
+                other => panic!("expected Err(Custom), got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_does_not_shrink_after_panics() {
+        const LANES: usize = 4;
+        let panics_before = crate::metrics::batcher_packer_panics();
+        let batcher = Batcher::new(Arc::new(PanicOnPoisonBackend), 1, LANES, 0, 1024);
+
+        // Many more panics than lanes: a pool that loses a lane per panic is empty.
+        for _ in 0..(LANES * 3) {
+            assert!(matches!(batcher.submit(poison()).await, Err(ApiError::Custom(_))));
+        }
+        assert!(
+            crate::metrics::batcher_packer_panics() >= panics_before + (LANES * 3) as u64,
+            "panic counter must count every caught panic"
+        );
+        // Informational: the gauge is process-global and shared with the other
+        // tests, so it is only a lower bound here. The serve loop below is the
+        // real proof that no lane died.
+        assert!(
+            crate::metrics::batcher_packers_live() >= LANES as i64,
+            "live-lane gauge must still show every lane"
+        );
+
+        // The pool still serves traffic after the panics.
+        let mut hs = Vec::new();
+        for i in 0..32u8 {
+            let b = batcher.clone();
+            hs.push(tokio::spawn(async move { (i, b.submit(rlp(i)).await) }));
+        }
+        for h in hs {
+            let (i, got) = h.await.unwrap();
+            assert_eq!(got.unwrap(), hash_of(&rlp(i)));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn all_lanes_still_run_in_parallel_after_panics() {
+        use tokio::sync::Barrier;
+        const LANES: usize = 3;
+        struct BarrierOrPanic {
+            barrier: Arc<Barrier>,
+        }
+        #[async_trait]
+        impl BatchBackend for BarrierOrPanic {
+            async fn submit_group(&self, rlps: Vec<Bytes>) -> Vec<Result<TxHash>> {
+                if rlps.iter().any(|r| r.first() == Some(&0xEE)) {
+                    panic!("boom");
+                }
+                self.barrier.wait().await;
+                rlps.iter().map(|r| Ok(hash_of(r))).collect()
+            }
+        }
+        let backend = Arc::new(BarrierOrPanic {
+            barrier: Arc::new(Barrier::new(LANES)),
+        });
+        let batcher = Batcher::new(backend, 1, LANES, 0, 1024);
+        for _ in 0..(LANES * 2) {
+            assert!(batcher.submit(poison()).await.is_err());
+        }
+        // The barrier releases only if all LANES lanes are alive at once.
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            let (a, b, c) = tokio::join!(
+                batcher.submit(rlp(1)),
+                batcher.submit(rlp(2)),
+                batcher.submit(rlp(3))
+            );
+            (a, b, c)
+        })
+        .await
+        .expect("all lanes must still be alive after panics");
+        assert!(joined.0.is_ok() && joined.1.is_ok() && joined.2.is_ok());
     }
 
     #[tokio::test]

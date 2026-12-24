@@ -1,6 +1,7 @@
 use anyhow::anyhow;
 use clap::Parser;
 use rome_obs::Otel;
+use rome_via_classify::redact::redact_text;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio_util::sync::CancellationToken;
 
@@ -26,13 +27,13 @@ async fn main() -> anyhow::Result<()> {
         .max_connections(5)
         .connect(&cfg.source_db_url)
         .await
-        .map_err(|e| anyhow!("Failed to connect to source DB: {e}"))?;
+        .map_err(|e| anyhow!("Failed to connect to source DB {}: {}", cfg.source_db_url, redact_text(&e.to_string())))?;
 
     let target = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
         .connect(&cfg.target_db_url)
         .await
-        .map_err(|e| anyhow!("Failed to connect to target DB: {e}"))?;
+        .map_err(|e| anyhow!("Failed to connect to target DB {}: {}", cfg.target_db_url, redact_text(&e.to_string())))?;
 
     // Run sqlx migrations against target DB.
     // ignore_missing=true because rome-via-enrich shares the same

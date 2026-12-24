@@ -192,6 +192,20 @@ impl ReadPool {
             Err(_) => Err(anyhow::anyhow!("emulation timed out")),
         }
     }
+
+    /// Drive a future to completion on one pool worker and await its output on
+    /// the caller's runtime. For async SDK calls that start their own blocking
+    /// work: the pool's admission (workers, queue, backpressure, shedding) then
+    /// bounds how many run at once. Needs a multi-thread runtime (the proxy's);
+    /// the worker is a plain thread, so `block_on` is allowed there.
+    pub async fn run_future<Fut, R>(&self, fut: Fut) -> anyhow::Result<R>
+    where
+        Fut: std::future::Future<Output = R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let handle = tokio::runtime::Handle::current();
+        self.run(move || handle.block_on(fut)).await
+    }
 }
 
 /// Best-effort: nice the calling (read-pool worker) thread so write/confirm
@@ -352,6 +366,69 @@ mod tests {
             "shed must wait for the deadline (backpressure), not reject instantly"
         );
         drop(block_tx);
+        drop(held);
+    }
+
+    /// `run_future` drives the future on a pool worker (its polls happen on a
+    /// `rome-read` thread), returns its output, and work the future starts with
+    /// `spawn_blocking` still runs and is awaited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_future_runs_on_a_pool_worker_and_returns_its_output() {
+        let pool = ReadPool::new().unwrap();
+        let out = pool
+            .run_future(async {
+                let polled_on = std::thread::current().name().map(str::to_string);
+                let blocking = tokio::task::spawn_blocking(|| 40 + 2).await.unwrap();
+                (polled_on, blocking)
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.0.as_deref(), Some("rome-read"));
+        assert_eq!(out.1, 42);
+    }
+
+    /// A panic inside the future is contained: `Err`, and the pool still works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_future_panic_is_isolated() {
+        let pool = ReadPool::new().unwrap();
+        let r = pool
+            .run_future(async {
+                if true {
+                    panic!("boom in a future");
+                }
+                0
+            })
+            .await;
+        assert!(r.is_err());
+        assert_eq!(pool.run_future(async { 7 }).await.unwrap(), 7);
+    }
+
+    /// Admission is the pool's: with the single worker held, a future waits for it
+    /// (it is not started elsewhere), and a full queue sheds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_future_waits_for_a_worker_and_is_bounded_by_the_pool() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pool = ReadPool::with_capacity(1, 1).unwrap();
+        let (block_tx, held) = saturate(&pool);
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+        let pool2 = pool.clone();
+        let jh = tokio::spawn(async move {
+            pool2
+                .run_future(async move {
+                    flag.store(true, Ordering::SeqCst);
+                    1
+                })
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "the future must not start while every pool worker is busy"
+        );
+        drop(block_tx);
+        assert_eq!(jh.await.unwrap().unwrap(), 1);
+        assert!(started.load(Ordering::SeqCst));
         drop(held);
     }
 }

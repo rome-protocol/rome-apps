@@ -6,7 +6,7 @@
 //!
 //! This is the RED case the FakeRpc fixtures never had: proving that a log
 //! walk resolved from the indexed DB (not a `[Earliest, Latest]`
-//! `eth_getLogs`, which the production proxy caps at 12,000 blocks →
+//! `eth_getLogs`, which the production proxy refuses over its block-range cap →
 //! `-32005 block range too wide`) produces a correct `LogEntry` set — the
 //! same `(block_number, tx_index, log_index)` ordering + `data`/`topics`
 //! shape the fixed-point walk depends on.
