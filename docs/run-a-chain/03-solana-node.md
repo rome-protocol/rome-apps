@@ -90,7 +90,7 @@ Expected: `--log-messages-bytes-limit 2000000`. The smoke test on [page 9](09-fi
 A hosted RPC provider can stand in for your node on **devnet**, and serve as the failover and backfill provider on mainnet. Check these points first, then run `preflight.sh` against it:
 
 - **Log limit.** It is a node setting. You cannot change it on a hosted endpoint. Unless the provider states that it keeps longer logs, assume 10,000 bytes. A large EVM event is then cut.
-- **Rate limits.** Hercules asks for every slot, all day. The proxy reads accounts on every call. Do not use the free public endpoints (`api.devnet.solana.com`, `api.mainnet-beta.solana.com`) to run a chain.
+- **Rate limits.** With the kit's settings and no user traffic (Solana devnet, v0.9.0, December 2026) the services make about 41 requests a second, about 3.5 million a day: about 34 a second from Hercules (3.0 million a day) and 7 from the proxy (0.6 million). Hercules asks for every slot and reads every transaction of the rome-evm program, those of other chains on the program too, so the number grows with their traffic and yours. A catch-up after a stop needs much more, see [page 7](07-database-and-hercules.md#start-and-check). Your node or your provider plan must allow this. Do not use the free public endpoints (`api.devnet.solana.com`, `api.mainnet-beta.solana.com`) to run a chain.
 - **History.** Ask how far back `getBlock` and `getSignaturesForAddress` go.
 - **WebSocket.** `logsSubscribe` must be available if you use `confirm.mode: ws`.
 - **API keys.** A key in the URL ends up in config files. Protect them. The proxy has `redact_upstream_errors` and `redact_panic_payloads` to keep URLs out of error messages.

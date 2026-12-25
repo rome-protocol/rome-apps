@@ -137,8 +137,9 @@ sequenceDiagram
   Standard `eth_*` method shapes are never altered.
 - **Rome features live under `rome_*`.** Extensions such as `rome_emulateTx` or
   `rome_getResources` are opt-in additions; they never replace an `eth_*` method.
-- **Hercules translates faithfully.** Blocks produced from Rome execution look like Ethereum
-  blocks to downstream EVM tooling; no fields that standard parsers would reject.
+- **Hercules translates faithfully.** Blocks produced from Rome execution are Ethereum-style
+  blocks. Some fields and methods differ from Ethereum: see
+  [Differences from Ethereum](docs/run-a-chain/08-proxy.md#differences-from-ethereum).
 - **Resource pooling is internal.** Payer keypairs, holder accounts and compute-budget
   reservations are hidden; the external API is a normal "send tx, get receipt" loop.
 - **No faucet or free-mint endpoints** in the services.
@@ -464,7 +465,8 @@ Implements the standard [Ethereum JSON-RPC API](https://ethereum.org/en/develope
 `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_sendRawTransaction`,
 `eth_getTransactionByHash` / `…ByBlockHashAndIndex` / `…ByBlockNumberAndIndex`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` / `…ByHash`, `eth_getBlockReceipts`,
-`eth_getBlockTransactionCountByNumber` / `…ByHash`, `eth_getLogs`, filters
+`eth_getBlockTransactionCountByNumber` / `…ByHash`, `eth_getLogs` (without `blockHash`, see
+[Differences from Ethereum](docs/run-a-chain/08-proxy.md#differences-from-ethereum)), filters
 (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`,
 `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), uncle methods (always
 empty), `eth_syncing`, `eth_accounts`, `net_version`, `net_listening`, `net_peerCount`,

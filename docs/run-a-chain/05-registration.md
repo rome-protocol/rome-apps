@@ -2,6 +2,22 @@
 
 Only Rome can register a chain. The program accepts the registration instruction from one key that Rome holds.
 
+## Before you send: check your chain id on the program
+
+Registration is permanent. So check first that no chain on the program has your chain id.
+
+- Devnet program: `RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf`. This read works with the image `ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet`.
+- Mainnet-beta: Ask Rome for the program id before you choose a chain id.
+
+```bash
+docker run --rm --entrypoint ./cli ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet \
+  -p <PROGRAM_ID> -u <SOLANA_RPC_URL> get-rollups
+```
+
+Expected: the line `Get rollups`, then one line for each chain on the program, and none with `chain: <CHAIN_ID>,`. The container must be able to reach the RPC URL.
+
+Also look in Rome's public chain list, <https://github.com/rome-protocol/rome-registry>.
+
 ## What to send Rome
 
 | Item | Example |
@@ -10,6 +26,8 @@ Only Rome can register a chain. The program accepts the registration instruction
 | Chain id | `<CHAIN_ID>` |
 | Gas mint address on that cluster | `<GAS_MINT>` |
 | Single state | `true` |
+
+Send these four values to your contact at Rome Protocol. If you have none yet, use this form: <https://forms.gle/FTqouv1govNVEC9U7>.
 
 The mint must already exist on that cluster. Registration reads it.
 
@@ -25,7 +43,7 @@ Expected: `0 failed`. It proves [the three mint rules](04-gas-token.md#mint-rule
 
 - the **program id**,
 - confirmation that the chain is registered,
-- the **release version** of the rome-apps image that matches the program,
+- the **release version** of the rome-apps image that matches the program. It goes in `.env` as `ROME_APPS_VERSION`,
 - the **program build** of that release: the `git_hash` of the on-chain program. It goes in `.env` as `PROGRAM_GIT_HASH`.
 
 ## The image tag
@@ -84,9 +102,9 @@ rome-evm build info: BuildInfo { version: "...", compile_datetime: "...", rustc_
 
 ## Create the treasury accounts
 
-Each chain has 64 treasury accounts in the program. Create them once, before the first contract deploy. Any funded Solana key can pay, for example a payer key.
+Each chain has 64 treasury accounts in the program. Create them once, before the first contract deploy. Any funded Solana key can pay, for example a payer key. It costs about 0.022 SOL (devnet, December 2026).
 
-The next commands use the starter kit's `cli` service. Fill in `.env`, create the keys and run `./render.sh` first ([kit README](../../examples/run-a-chain/README.md)).
+The next commands use the starter kit's `cli` service. Fill in `.env`, create the keys, fund the payers and run `./render.sh` first ([kit README](../../examples/run-a-chain/README.md)).
 
 ```bash
 docker compose run --rm cli -p <PROGRAM_ID> -c <CHAIN_ID> -u <SOLANA_RPC_URL> \

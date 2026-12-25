@@ -2,6 +2,8 @@
 
 A Rome chain is an EVM chain that runs inside a Solana program. This guide is for a team that runs its own chain: its own Solana RPC node, database, indexer, JSON-RPC proxy and gas token.
 
+The software is source-available ([LICENSE](../../LICENSE)). Commercial use needs written permission from Rome Protocol: <https://forms.gle/FTqouv1govNVEC9U7>.
+
 Read the pages in order.
 
 1. [Overview](01-overview.md)
@@ -15,7 +17,20 @@ Read the pages in order.
 9. [First transactions](09-first-transactions.md)
 10. [Running it](10-running-it.md)
 
-The starter kit with Docker Compose, config templates and check scripts is in [`examples/run-a-chain`](../../examples/run-a-chain/README.md).
+## Get the starter kit
+
+The starter kit with Docker Compose, config templates and check scripts is in [`examples/run-a-chain`](../../examples/run-a-chain/README.md) of this repository. The later pages run their commands there.
+
+```bash
+git clone https://github.com/rome-protocol/rome-apps
+cd rome-apps/examples/run-a-chain
+```
+
+Expected: `Cloning into 'rome-apps'...`, and you are in the kit directory.
+
+The clone does not choose the version of the services. Rome tells you the image version. It goes into `.env` as `ROME_APPS_VERSION`.
+
+## Devnet first
 
 Do the whole guide on Solana devnet first. Then repeat it on mainnet-beta.
 
