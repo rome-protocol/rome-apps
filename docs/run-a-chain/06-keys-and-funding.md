@@ -30,13 +30,17 @@ Each payer entry has `payer_keypair` and **one** of:
 
 ## Create the keys
 
+In `examples/run-a-chain`, the payer keys:
+
 ```bash
 mkdir -p keys/fee-recipients && chmod 700 keys
 for i in 1 2 3 4; do
-  solana-keygen new --no-bip39-passphrase -o keys/payer$i.json
+  solana-keygen new --no-bip39-passphrase --silent -o keys/payer$i.json
 done
 solana-keygen pubkey keys/payer1.json
 ```
+
+Expected: `Wrote new keypair to keys/payer1.json` and so on for each key, then the address of `payer1`. `--silent` keeps the recovery phrases off the screen.
 
 Fee recipients, as password-protected keystores:
 
@@ -45,6 +49,17 @@ cast wallet new keys/fee-recipients fee-recipient-1
 ```
 
 Expected: it asks for a password and prints the address. Repeat for 2, 3 and 4. Put the addresses in `.env` as `FEE_RECIPIENT_1` to `FEE_RECIPIENT_4`. Then move the keystores off the host.
+
+The deployer key, which [page 9](09-first-transactions.md) uses:
+
+```bash
+mkdir -p "$HOME/.foundry/keystores"
+cast wallet new "$HOME/.foundry/keystores" deployer
+```
+
+Expected: a password prompt, then the address.
+
+The mint authority is the key you made on [page 4](04-gas-token.md#create-the-mint).
 
 The containers run as `KEYS_UID:KEYS_GID` from `.env`. Set these to the owner of `keys/` (`id -u`, `id -g`), so the proxy can read files that only you can read.
 
@@ -63,6 +78,8 @@ The sender's gas covers the fee, the treasury amount and the rent of accounts th
 solana transfer "$(solana-keygen pubkey keys/payer1.json)" <AMOUNT_SOL> \
   --allow-unfunded-recipient --url <SOLANA_RPC_URL>
 ```
+
+This pays from your Solana CLI's default keypair (`solana config get`). Add `--from <KEYPAIR> --fee-payer <KEYPAIR>` to use another one.
 
 Check:
 

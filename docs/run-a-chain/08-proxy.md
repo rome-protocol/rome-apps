@@ -14,9 +14,11 @@ Expected in the log: `v1 sender: SIMD-0385 gate active`, then the values of the 
 Check:
 
 ```bash
-curl -s http://127.0.0.1:9091/healthz -o /dev/null -w '%{http_code}\n'
-cast chain-id --rpc-url http://127.0.0.1:9090
-curl -s http://127.0.0.1:9090 -H 'content-type: application/json' \
+export RPC=http://127.0.0.1:9090       # your RPC_BIND and RPC_PORT
+export METRICS=http://127.0.0.1:9091   # your METRICS_PORT
+curl -s "$METRICS/healthz" -o /dev/null -w '%{http_code}\n'
+cast chain-id --rpc-url "$RPC"
+curl -s "$RPC" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"rome_isCompatible"}'
 ```
 
@@ -27,6 +29,28 @@ The proxy reads its config once, at start. After you change a setting, follow [C
 The proxy serves plain HTTP and WebSocket. Put a reverse proxy with TLS and rate limits in front of port 9090. Do not publish 9091.
 
 The limits in the kit, such as the log query limits and the fee cap, are examples. Set them for your traffic.
+
+## Differences from Ethereum
+
+The proxy speaks Ethereum JSON-RPC. These are the differences a client is most likely to meet today.
+
+**Block numbers have gaps.** With the kit's [parse mode](07-database-and-hercules.md#parse-mode), block numbers are Solana slots. A skipped slot has no block: `eth_getBlockByNumber` returns `null` for its number, and the next block's parent is the last block before the gap. To walk back through the chain, follow `parentHash`, not the number.
+
+**`eth_getLogs` does not support `blockHash`.** It ignores it and answers from `fromBlock` and `toBlock`, which are `latest` when not given: an empty list, or the logs of another block, with no error. Get the block number with `eth_getBlockByHash` (`null` for an unknown hash), then query with `fromBlock` and `toBlock` set to it.
+
+**Some block fields are not filled.**
+
+- `logsBloom` is always zero, in blocks and in receipts. Do not use it to skip blocks.
+- `transactionsRoot` and `receiptsRoot` are always the root of an empty list (`0x56e81f17...`), also in a block with transactions.
+- `stateRoot` is always zero.
+
+A client that checks these fields against the block's content is affected. go-ethereum's `BlockByNumber` and `BlockByHash` return an error for a block with a transaction. Read such a block with raw JSON-RPC: `eth_getBlockByNumber` or `eth_getBlockByHash`.
+
+**Deposits.** A deposit is transaction type `0x7e`. `eth_getBlockByNumber` and `eth_getBlockByHash` show it as type `0x0`; use the receipt to tell a deposit from a transfer. go-ethereum does not know type `0x7e`: its `TransactionByHash` returns an error for a deposit.
+
+**Legacy transactions have no `type` field** in `eth_getTransactionByHash` and in blocks with full transactions. Their receipts say `0x0`.
+
+**`gasPrice` can be `null`.** `eth_getTransactionByHash` and blocks with full transactions answer `"gasPrice": null` for a mined type-2 transaction and for a deposit. For the price a transaction paid, read `effectiveGasPrice` in its receipt.
 
 ## Core settings
 

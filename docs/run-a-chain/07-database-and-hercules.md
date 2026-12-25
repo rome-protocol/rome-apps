@@ -45,6 +45,8 @@ After that, Hercules continues from the last slot in the database. Changing `sta
 
 A provider with a smaller log limit can return a cut log. With `reject_truncated_logs` on, Hercules then does not record that transaction and writes an error line. It does not record it wrong.
 
+Hercules asks each provider `getFirstAvailableBlock` every 15 s; one failed or refused answer marks it offline until the next good one. With the same URL in both lists, both go offline together and loading pauses; after 30 s with no provider Hercules exits and Docker restarts it. A repeated URL is no backup. For the proxy it is no backup either: it warns at start that failover stays off.
+
 ## Admin port
 
 `admin_rpc` answers `inSync`, `lastIndexedSlot`, `lastSolanaStorageSlot` and `lastEthereumStorageSlot`. With a `block_producer` configured it also has methods that **write**. Never publish this port. The starter kit binds it inside the container only.
@@ -65,6 +67,8 @@ solana slot --url <SOLANA_RPC_URL> --commitment confirmed
 ```
 
 Expected: `{"jsonrpc":"2.0","result":<slot>,"id":1}`. The slot grows. After the catch-up it stays close to the second command's slot.
+
+**Catch-up.** When Hercules is behind, it loads as fast as your node answers: on Solana devnet with the kit's settings (v0.9.0, December 2026) about 65 slots a second. Measured through a forwarder, that was about 350 requests a second, about 23% of them refused. Hercules retries; calls through the proxy can fail meanwhile ([page 10](10-running-it.md#common-errors)). If your node refuses requests, set `block_loader.batch_size` lower in `templates/hercules-config.yml` and [apply it](10-running-it.md#change-a-setting). At `4` the same node refused none, at about 55 slots and 245 requests a second.
 
 ## Settings
 

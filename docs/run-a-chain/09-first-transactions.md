@@ -3,14 +3,15 @@
 Commands in this page run in `examples/run-a-chain`. Set:
 
 ```bash
-export RPC=http://127.0.0.1:9090
+export RPC=http://127.0.0.1:9090   # your RPC_BIND and RPC_PORT
 ```
 
-## 1. Keys for testing
+## 1. Your test key
+
+Use the `deployer` key from [page 6](06-keys-and-funding.md#create-the-keys).
 
 ```bash
-mkdir -p "$HOME/.foundry/keystores"
-cast wallet new "$HOME/.foundry/keystores" deployer
+cast wallet address --account deployer
 ```
 
 Expected: a password prompt, then the address. Use it as `<USER>` below.
@@ -19,7 +20,15 @@ Expected: a password prompt, then the address. Use it as `<USER>` below.
 
 A deposit moves your gas token from a Solana wallet into the chain's pool and credits an EVM address.
 
-You need `keys/funder.json`: a Solana keypair that holds your gas token in its associated token account, and some SOL.
+You need `keys/funder.json`: a Solana keypair that holds your gas token in its associated token account, and some SOL. Make it and fund it:
+
+```bash
+solana-keygen new --no-bip39-passphrase --silent -o keys/funder.json
+solana transfer "$(solana-keygen pubkey keys/funder.json)" 0.5 --allow-unfunded-recipient --url <SOLANA_RPC_URL>
+spl-token transfer <GAS_MINT> 1000 "$(solana-keygen pubkey keys/funder.json)" --fund-recipient --allow-unfunded-recipient --url <SOLANA_RPC_URL>
+```
+
+Expected: a signature for the second command and for the third. They pay and send from your Solana CLI's default keypair: it must hold the gas token.
 
 The amount is in wei (18 decimals). 100 tokens is `100000000000000000000`.
 
@@ -49,6 +58,8 @@ In a wallet such as MetaMask, add a network:
 | Chain id | `<CHAIN_ID>` |
 | Currency symbol | your token's symbol |
 | Decimals | 18 |
+
+The sender pays the price the transaction carries: `gasPrice` in a legacy transaction, `maxFeePerGas` in a type-2 transaction. So set `maxFeePerGas` to the current `eth_gasPrice`, also when a wallet proposes a higher one. If the price moved and the transaction is refused, ask `eth_gasPrice` again.
 
 ## 4. Send
 
@@ -118,10 +129,7 @@ All from the public [rome-solidity](https://github.com/rome-protocol/rome-solidi
 
 ### Deploy the wrapper factory
 
-```bash
-git clone https://github.com/rome-protocol/rome-solidity && cd rome-solidity
-npm install
-```
+Use the `rome-solidity` checkout you made on [page 4](04-gas-token.md#add-the-name-and-symbol). Run these commands in it.
 
 Add your chain to `networks` in `hardhat.config.ts`:
 
@@ -135,6 +143,8 @@ mychain: {
   gasPrice: <GAS_PRICE_WEI>n, // from: cast gas-price
 },
 ```
+
+Use the `deployer` key of [step 1](#1-your-test-key): it has gas from step 2. `keystore set` asks for a new password for Hardhat's keystore, then for the private key. `cast wallet private-key --account deployer` prints it: run it on a terminal that is not logged, paste it at the prompt, then clear the terminal. Each later script run asks for the Hardhat password.
 
 ```bash
 npx hardhat keystore set MYCHAIN_PRIVATE_KEY
@@ -151,7 +161,7 @@ npx tsx scripts/erc20spl/deploy-named-factory.ts --network mychain --no-grandfat
 
 ### Wrap your gas token
 
-The factory takes the name and symbol from the mint's metadata. Convert the mint address to 32 bytes, then register it:
+The factory takes the name and symbol from the mint's metadata: the name is cut to 25 bytes and gets ` (Rome)`, the symbol is cut to 10 bytes. Convert the mint address to 32 bytes, then register it. `<FACTORY>` is the address the deploy printed. The commands use `RPC`, set at the top of this page.
 
 ```bash
 MINT_HEX=$(python3 -c 'import sys

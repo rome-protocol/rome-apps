@@ -10,10 +10,12 @@ PostgreSQL, the schema migrations, Hercules and the proxy of one Rome chain, wit
 | `docker-compose.yml` | The services. The database and the Hercules admin port are not published. |
 | `preflight.sh` | Checks node, gas mint, registration, image network, payers and database. `--mint` checks only the gas mint. Sends nothing. |
 | `smoke.sh` | Checks a running chain. `--read-only` sends nothing. |
+| `create-token-metadata.mjs` | Names your gas token ([page 4](../../docs/run-a-chain/04-gas-token.md#add-the-name-and-symbol)). |
+| `create-token-metadata.test.mjs` | Its test, without network: `node --test create-token-metadata.test.mjs`, beside the script in a `rome-solidity` checkout. |
 
 ## Order
 
-1. Set up your [Solana node](../../docs/run-a-chain/03-solana-node.md) and your [gas token](../../docs/run-a-chain/04-gas-token.md). Check the mint before you ask for registration:
+1. Set up your [Solana node](../../docs/run-a-chain/03-solana-node.md) and your [gas token](../../docs/run-a-chain/04-gas-token.md), with its name and symbol. Check the mint before you ask for registration:
 
    ```bash
    SOLANA_RPC_URL='<SOLANA_RPC_URL>' GAS_MINT=<GAS_MINT> ./preflight.sh --mint
@@ -21,14 +23,14 @@ PostgreSQL, the schema migrations, Hercules and the proxy of one Rome chain, wit
 
    Expected: `0 failed`.
 
-2. [Register](../../docs/run-a-chain/05-registration.md): send Rome your chain id and gas mint. Get the program id, the release version and its program build. Confirm with `get-rollups` and note the registration slot.
+2. [Register](../../docs/run-a-chain/05-registration.md): [check your chain id on the program](../../docs/run-a-chain/05-registration.md#before-you-send-check-your-chain-id-on-the-program), then send Rome your chain id and gas mint. Get the program id, the release version and its program build. Confirm with `get-rollups` and note the registration slot.
 3. Fill in the settings. `START_SLOT` is the registration slot. `ROME_APPS_NETWORK` is `testnet` or `mainnet`, the build of the program ([page 5](../../docs/run-a-chain/05-registration.md#the-image-tag)).
 
    ```bash
    cp .env.example .env && chmod 600 .env
    ```
 
-4. Create the [payer keys and fund them](../../docs/run-a-chain/06-keys-and-funding.md) in `keys/`.
+4. [Create the keys](../../docs/run-a-chain/06-keys-and-funding.md#create-the-keys) (the payer keys in `keys/`) and [fund the payers](../../docs/run-a-chain/06-keys-and-funding.md#fund-the-payers).
 5. Render the config files:
 
    ```bash
@@ -51,7 +53,7 @@ PostgreSQL, the schema migrations, Hercules and the proxy of one Rome chain, wit
    ./preflight.sh
    ```
 
-   Expected: `0 failed`. Read every `WARN` line.
+   Expected: `0 failed`. Read every `WARN` line. If you change `.env` to fix a `FAIL`, run `./render.sh` again: the services read `config/`, not `.env`.
 
 9. Start:
 
@@ -68,11 +70,15 @@ PostgreSQL, the schema migrations, Hercules and the proxy of one Rome chain, wit
 
 Edit `.env` or `templates/`, run `./render.sh`, then `docker compose restart proxy` (or `hercules`). `docker compose up -d` alone keeps the old config in use. See [Change a setting](../../docs/run-a-chain/10-running-it.md#change-a-setting).
 
+Before you restart or stop the proxy, see [Stop or restart the proxy](../../docs/run-a-chain/10-running-it.md#stop-or-restart-the-proxy).
+
 ## Stop and reset
 
 ```bash
 docker compose down        # stops the services, keeps the database
 docker compose down -v     # also deletes the database
 ```
+
+Before you restart or stop the proxy, see [Stop or restart the proxy](../../docs/run-a-chain/10-running-it.md#stop-or-restart-the-proxy).
 
 Before you move this host from devnet to mainnet, run `docker compose down -v`. See [the guide](../../docs/run-a-chain/README.md).

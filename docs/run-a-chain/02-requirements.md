@@ -48,18 +48,26 @@ Database size grows with your chain's history. Hercules does not delete old rows
 | Agave on the RPC node | 4.5.0 or later |
 | PostgreSQL | 18 |
 | Docker with Compose v2 | current |
-| `curl`, `jq`, `envsubst` (package `gettext`) | current |
+| `git`, `curl`, `jq`, `openssl`, `envsubst` (package `gettext`) | current |
 | Solana CLI (`solana`, `solana-keygen`) | current |
 | Foundry (`cast`, `forge`) for the examples | the commands were tried with 1.5.1 |
-| `spl-token`, to inspect the gas mint ([page 4](04-gas-token.md)) | current |
-| `python3`, and Node.js with `npm`, to deploy the wrapper factory and wrap the gas token ([page 9](09-first-transactions.md#contracts-most-apps-need)) | current |
-| rome-apps image | `ghcr.io/rome-protocol/rome-apps:<VERSION>-<NETWORK>`, for example `v0.9.0-testnet`. Rome tells you the version. The network is `testnet` or `mainnet`, the build of the program ([page 5](05-registration.md#the-image-tag)). |
+| `spl-token`, to create and inspect the gas mint ([page 4](04-gas-token.md)) | current |
+| Node.js with `npm`, to name the gas token ([page 4](04-gas-token.md#add-the-name-and-symbol)) and deploy the wrapper factory ([page 9](09-first-transactions.md#contracts-most-apps-need)) | current |
+| `python3`, to wrap the gas token ([page 9](09-first-transactions.md#wrap-your-gas-token)) | current |
+| rome-apps image | `ghcr.io/rome-protocol/rome-apps:<VERSION>-<NETWORK>`, for example `v0.9.0-testnet`. Rome tells you the version, and it goes into `.env`. The network is `testnet` or `mainnet`, the build of the program ([page 5](05-registration.md#the-image-tag)). |
+
+Where to get them:
+
+- `solana`, `solana-keygen` and `spl-token` are in the `solana-release` archive at <https://github.com/anza-xyz/agave/releases> (tried: 4.5.2).
+- Foundry: <https://github.com/foundry-rs/foundry/releases/tag/v1.5.1>.
+- Node.js LTS: <https://nodejs.org/en/download>.
+- Docker: <https://docs.docker.com/engine/install/>.
 
 The services send only Solana version 1 transactions (SIMD-0385). The cluster must have that feature active. The proxy checks it at start and stops if it is not. The preflight script checks it too.
 
 ## What to have ready
 
-- A chain id that is not in use. Check [chainlist.org](https://chainlist.org). Pick a number below 2^52 so wallets accept it.
+- A chain id that is not in use. Check [chainlist.org](https://chainlist.org), and [check it on the program](05-registration.md#before-you-send-check-your-chain-id-on-the-program). Pick a number below 2^52 so wallets accept it.
 - The gas token mint on the right cluster ([page 4](04-gas-token.md)).
 - A TLS certificate and a domain for the JSON-RPC endpoint.
 - A second Solana RPC provider for failover ([page 3](03-solana-node.md)).

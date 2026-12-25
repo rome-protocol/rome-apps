@@ -57,11 +57,14 @@ services:
   hercules:
     image: *image
     restart: unless-stopped
+    # A stop can wait for the next provider check, which runs every 15 s.
+    stop_grace_period: 30s
     user: "${KEYS_UID:-1000}:${KEYS_GID:-1000}"
     environment:
       SERVICE_NAME: hercules
       HERCULES_CONFIG: /opt/hercules-config.yml
       LOG_FILTER: ${LOG_FILTER:-info}
+      LOG_LEVEL_ENV: ${LOG_LEVEL:-info}
       ENABLE_OTEL_METRICS: ${ENABLE_OTEL_METRICS:-false}
       ENABLE_OTEL_TRACING: ${ENABLE_OTEL_TRACING:-false}
       OTLP_RECEIVER_URL: ${OTLP_RECEIVER_URL:-}
@@ -85,6 +88,7 @@ services:
       SERVICE_NAME: proxy
       PROXY_CONFIG: /opt/proxy-config.yml
       LOG_FILTER: ${LOG_FILTER:-info}
+      LOG_LEVEL_ENV: ${LOG_LEVEL:-info}
       ENABLE_OTEL_METRICS: ${ENABLE_OTEL_METRICS:-false}
       ENABLE_OTEL_TRACING: ${ENABLE_OTEL_TRACING:-false}
       OTLP_RECEIVER_URL: ${OTLP_RECEIVER_URL:-}
@@ -92,8 +96,8 @@ services:
       - *proxy-config
       - *keys
     ports:
-      - "${RPC_BIND:-127.0.0.1}:9090:9090"   # JSON-RPC and WebSocket
-      - "127.0.0.1:9091:9091"                # /metrics and /healthz, host only
+      - "${RPC_BIND:-127.0.0.1}:${RPC_PORT:-9090}:9090"   # JSON-RPC and WebSocket
+      - "127.0.0.1:${METRICS_PORT:-9091}:9091"            # /metrics and /healthz, host only
     ulimits:
       nofile:
         soft: 65536

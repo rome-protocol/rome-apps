@@ -44,11 +44,65 @@ Registration does not check rule 3. A mint with a hook or a fee can be registere
 
 - Use the legacy **SPL Token** program.
 - Use **6 or 9 decimals**. Amounts on your chain are in wei (18 decimals). A deposit must be a multiple of `10^(18 - decimals)`.
-- Give the mint **name and symbol metadata**. Apps and the ERC-20 wrapper read it.
+- Give the mint **name and symbol metadata** ([below](#add-the-name-and-symbol)). Apps read it, and [page 9](09-first-transactions.md#wrap-your-gas-token) cannot wrap your gas token without it.
 - Decide on the **freeze authority**. Whoever holds it can freeze the chain's token account and stop deposits and withdrawals. Remove it if you do not need it.
 - Protect the **mint authority** like a treasury key.
 
-Check your mint:
+## Create the mint
+
+You need a Solana keypair with a little SOL to pay: `<PAYER_KEYPAIR>`. Give its full path: later pages use it from other directories. `<HOLDER>` is the address that receives the tokens. [Page 9](09-first-transactions.md#2-give-the-user-gas) takes them from your Solana CLI's default keypair, so use that keypair's address (`solana address`). `<AMOUNT>` is in whole tokens.
+
+Run these outside the clone of this repository, so that no key file lands in it:
+
+```bash
+solana config set --url <SOLANA_RPC_URL> --keypair <PAYER_KEYPAIR>
+solana-keygen new --no-bip39-passphrase --silent -o mint-authority.json
+spl-token create-token --decimals 9 --mint-authority "$(solana-keygen pubkey mint-authority.json)" --fee-payer <PAYER_KEYPAIR>
+```
+
+Expected: `Creating token <MINT> under program Tokenkeg...`, then `Address:`, `Decimals: 9` and `Signature:`. `<MINT>` is your gas mint. The number you give to `--decimals` is `GAS_MINT_DECIMALS` in the kit's `.env`. `create-token` sets no freeze authority.
+
+```bash
+spl-token create-account <MINT> --owner <HOLDER> --fee-payer <PAYER_KEYPAIR>
+spl-token address --token <MINT> --owner <HOLDER> --verbose
+```
+
+Expected: `Creating account <TOKEN_ACCOUNT>` and a signature, then `Wallet address: <HOLDER>` and `Associated token address: <TOKEN_ACCOUNT>`.
+
+```bash
+spl-token mint <MINT> <AMOUNT> <TOKEN_ACCOUNT> --mint-authority mint-authority.json --fee-payer <PAYER_KEYPAIR>
+```
+
+Expected: `Minting <AMOUNT> tokens`, then the token, the recipient and a signature.
+
+## Add the name and symbol
+
+For a legacy SPL Token mint, the name and symbol are a Metaplex Token Metadata account, signed by the mint authority. `spl-token initialize-metadata` does not create it. Keep the mint authority until the metadata exists.
+
+The kit has a script for it, [`create-token-metadata.mjs`](../../examples/run-a-chain/create-token-metadata.mjs). It runs inside a `rome-solidity` checkout, which has the library it needs. `<ROME_APPS>` is your clone of this repository. `<MINT_AUTHORITY_KEYPAIR>` is the full path of `mint-authority.json`. Give `--rpc` a URL without an API key.
+
+```bash
+git clone https://github.com/rome-protocol/rome-solidity && cd rome-solidity
+npm install
+cp <ROME_APPS>/examples/run-a-chain/create-token-metadata.mjs .
+node create-token-metadata.mjs --rpc <SOLANA_RPC_URL> --mint <GAS_MINT> \
+  --mint-authority <MINT_AUTHORITY_KEYPAIR> --payer <PAYER_KEYPAIR> --name "<NAME>" --symbol <SYMBOL>
+```
+
+Expected: the script checks and simulates, and sends nothing:
+
+```
+mint:     <GAS_MINT>
+metadata: <METADATA_ACCOUNT>
+simulation: ok, <N> compute units
+nothing was sent. Run again with --send.
+```
+
+Run the same command with `--send` to create the account. Expected: also `signature:`, `update authority:`, `name:`, `symbol:` and `uri:`. It cost 0.012 SOL on devnet. If a send expires, run the command again: it refuses if the account exists.
+
+Then keep `mint-authority.json` offline. Keep this checkout for [page 9](09-first-transactions.md#deploy-the-wrapper-factory).
+
+## Check your mint
 
 ```bash
 spl-token display <MINT> --url <RPC>
@@ -67,7 +121,7 @@ It needs `curl` and `jq`, reads the mint and sends nothing. Expected:
 ```
 == gas mint
 PASS  gas mint is an SPL Token mint
-PASS  gas mint decimals: 6
+PASS  gas mint decimals: 9
 PASS  gas mint has no active transfer hook or fee
 
 0 failed, 0 warnings
@@ -86,6 +140,8 @@ eth_gasPrice (wei) = ceil(rate × 1.02 × 10^9 × gas_price_mul)
 Example: rate 150 and `gas_price_mul` 1.0 give `eth_gasPrice` = 153 gwei. A transaction that uses 10,000 gas (10,000 lamports of cost) then costs about 0.0015 of your token.
 
 The 1.02 is a margin, so that a price read a moment ago is still accepted. A transaction with a gas price below `ceil(rate × 10^9 × gas_price_mul)` is refused.
+
+The sender pays the price the transaction carries: `gasPrice` in a legacy transaction, `maxFeePerGas` in a type-2 transaction. So set `maxFeePerGas` to the current `eth_gasPrice`. If the price moved and the transaction is refused, ask `eth_gasPrice` again.
 
 The rate must be above 0.000000001 (1e-9) and below 1,000,000,000 (1e9) gas tokens per SOL. Outside that range the proxy gives no gas price: `eth_gasPrice` returns an error.
 
@@ -124,7 +180,8 @@ price_manager:
 Check after start:
 
 ```bash
-cast gas-price --rpc-url http://127.0.0.1:9090
+export RPC=http://127.0.0.1:9090   # your RPC_BIND and RPC_PORT
+cast gas-price --rpc-url "$RPC"
 ```
 
 Expected: rate × 1.02 × `gas_price_mul` gwei, printed in wei. For rate 150: `153000000000`.

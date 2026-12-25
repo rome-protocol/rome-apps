@@ -18,7 +18,9 @@ The proxy serves Prometheus metrics on `metrics_host`:
 
 Hercules has no metrics endpoint in this image. Watch its admin RPC (`lastIndexedSlot`, see [page 7](07-database-and-hercules.md)) and its log.
 
-Both services can also send OpenTelemetry data: set `ENABLE_OTEL_METRICS=true` or `ENABLE_OTEL_TRACING=true` and `OTLP_RECEIVER_URL` in `.env`, then `docker compose up -d`. `LOG_FILTER` sets the log level.
+Both services can also send OpenTelemetry data: set `ENABLE_OTEL_METRICS=true` or `ENABLE_OTEL_TRACING=true` and `OTLP_RECEIVER_URL` in `.env`, then `docker compose up -d`.
+
+For debug lines set both `LOG_LEVEL=debug` and `LOG_FILTER=debug` (or a module filter such as `info,rome_evm_client=debug`, which shows Hercules' reads and retries) in `.env`, then `docker compose up -d`. That [recreates the proxy](#stop-or-restart-the-proxy).
 
 ## Alerts
 
@@ -55,7 +57,7 @@ The proxy and Hercules read their config once, at start. `docker compose up -d` 
    ./render.sh
    ```
 
-3. Restart the service that reads the value: `proxy`, `hercules`, or both (for example after a new node URL).
+3. Restart the service that reads the value: `proxy`, `hercules`, or both (for example after a new node URL). If you restart the proxy, first [stop its traffic](#stop-or-restart-the-proxy).
 
    ```bash
    docker compose restart proxy
@@ -64,16 +66,21 @@ The proxy and Hercules read their config once, at start. `docker compose up -d` 
 4. Check:
 
    ```bash
+   export RPC=http://127.0.0.1:9090   # your RPC_BIND and RPC_PORT
    docker compose logs --tail 50 proxy
    ./smoke.sh --read-only
-   cast gas-price --rpc-url http://127.0.0.1:9090   # after a price change
+   cast gas-price --rpc-url "$RPC"    # after a price change
    ```
 
    Expected: the log shows no error, the smoke script ends with `0 failed`, and the gas price is the new one ([page 4](04-gas-token.md#price-sources) has the formula).
 
-Some values in `.env` are used by Compose itself: `ROME_APPS_VERSION`, `ROME_APPS_NETWORK`, `KEYS_UID`, `KEYS_GID`, `RPC_BIND`, `LOG_FILTER` and the three OpenTelemetry values. Apply those with `docker compose up -d`. A `restart` does not pick them up.
+Some values in `.env` are used by Compose itself: `ROME_APPS_VERSION`, `ROME_APPS_NETWORK`, `KEYS_UID`, `KEYS_GID`, `RPC_BIND`, `RPC_PORT`, `METRICS_PORT`, `LOG_FILTER`, `LOG_LEVEL` and the three OpenTelemetry values. Apply those with `docker compose up -d`, which recreates the proxy: [stop its traffic](#stop-or-restart-the-proxy) first. A `restart` does not pick them up.
 
 Do not change `POSTGRES_PASSWORD` in `.env` alone. The database keeps the password it was created with. Do not change the settings that [page 7](07-database-and-hercules.md) says to choose once.
+
+## Stop or restart the proxy
+
+The proxy does not finish requests in progress when it stops. This holds for `docker compose restart`, `stop`, `down`, and an `up -d` that recreates it. First stop traffic to port 9090 at your reverse proxy and wait until the requests in progress are done. Afterwards, look up each transaction that got no answer with `eth_getTransactionReceipt`, and send it again if it has no receipt.
 
 ## Backups
 
@@ -84,7 +91,17 @@ Do not change `POSTGRES_PASSWORD` in `.env` alone. The database keeps the passwo
   docker compose exec -T postgres pg_dump -U rome -Fc rome > rome-$(date -u +%F).dump
   ```
 
-  Expected: a non-empty file. Test a restore with `pg_restore`.
+  Expected: a non-empty file. Test a restore into a second database, then drop it. `<DATE>` is the date in the file name.
+
+  ```bash
+  docker compose exec -T postgres createdb -U rome rome_restore
+  docker compose exec -T postgres pg_restore -U rome -d rome_restore --exit-on-error < rome-<DATE>.dump
+  docker compose exec -T postgres psql -U rome -d rome_restore -tAc 'select count(*) from eth_block'
+  docker compose exec -T postgres dropdb -U rome rome_restore
+  ```
+
+  Expected: the third command prints the number of blocks in the backup.
+
   The database can also be rebuilt from Solana, from `start_slot`. That needs a provider that still has all the blocks, and it takes a long time. Do not rely on it as your only backup.
 - **Config.** `.env`, the templates and your changes to them.
 
@@ -95,10 +112,11 @@ Run the **same version** of proxy and Hercules. The kit sets both from `ROME_APP
 1. Read the release notes.
 2. Back up the database.
 3. Set the new `ROME_APPS_VERSION` and `PROGRAM_GIT_HASH` in `.env`. If the release changes a template or adds a setting, make that change too.
-4. Apply: `./render.sh`, `docker compose pull`, then `docker compose up -d`. Migrations run first, then the services.
+4. [Stop the proxy's traffic](#stop-or-restart-the-proxy). Then apply: `./render.sh`, `docker compose pull`, then `docker compose up -d`. Migrations run first, then the services.
 5. Check:
 
    ```bash
+   export RPC=http://127.0.0.1:9090   # your RPC_BIND and RPC_PORT
    ./preflight.sh
    ETH_KEYSTORE_ACCOUNT=deployer ETH_PASSWORD=<PASSWORD_FILE> ./smoke.sh
    ```
@@ -110,7 +128,7 @@ Do not assume that a migration can be undone. To go back, set the old version. I
 Rome upgrades the on-chain program. Each program build has a matching release of the services. After an upgrade of the program or of your services, check which build is on chain:
 
 ```bash
-curl -s http://127.0.0.1:9090 -H 'content-type: application/json' \
+curl -s "$RPC" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"rome_buildInfo"}' | jq -r .result.program.git_hash
 ```
 
@@ -130,6 +148,7 @@ Test it once before you need it: stop the proxy's path to your node on devnet an
 | Message | Cause | Fix |
 |---|---|---|
 | `v1 gate (...) not active on this cluster` | The cluster or node does not have SIMD-0385 active. | Use a cluster and node version that do. |
+| `503` or `429` from your node in the proxy or Hercules log, or a call that fails with `rpc client error ... Status(503` | A request limit of the node or provider, most often during a catch-up. Hercules retries and logs few of these. Without a second provider the proxy does not retry a 503: that call fails. With one, it sends the call once more to the fallback, and after 2 failed calls in a row it stays there until your node is healthy again ([RPC failover](#rpc-failover)). | Check the limit and the refused requests on the node's side. Send the call again. If Hercules is catching up, lower `block_loader.batch_size` ([page 7](07-database-and-hercules.md#start-and-check)). |
 | `chain_id is not registered: <id>` | Wrong program id, chain id or cluster. | Run `get-rollups` with the same values. |
 | `Gas_price is less than the minimum value: a < b` | The price moved, or the client set it too low. | Ask `eth_gasPrice` again. Send with `--legacy`. |
 | `fee_recipients or holders expected` | A payer entry has both or neither. | Set exactly one. |
