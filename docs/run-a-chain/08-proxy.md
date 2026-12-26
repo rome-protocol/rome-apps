@@ -74,14 +74,16 @@ go-ethereum's `BlockByNumber` and `BlockByHash` read such blocks, except a block
 |---|---|---|---|
 | `rpc_url` | Your node. | `http://localhost:8899` | your node |
 | `commitment` | Read and confirm level. | `confirmed` | `confirmed` |
-| `confirm.mode` | How a sent transaction is confirmed: `poll`, `ws`, `hybrid`. | `poll` | `ws` |
-| `confirm.ws_url` | WebSocket endpoint. | none | your node's |
+| `confirm.mode` | How a sent transaction is confirmed. `poll` asks the node for its status. `ws` and `hybrid` read the node's log feed: see the note below. | `poll` | `poll` |
+| `confirm.ws_url` | WebSocket endpoint, for `ws` and `hybrid`. | none | your node's |
 | `confirm.poll_interval_ms` | Poll period. | `200` | default |
 | `confirm.timeout_ms` | Longest wait for one confirmation. | `30000` | default |
-| `confirm.poll_on_ws_drop` | Also polls while the WebSocket is down. | `false` | `true` |
+| `confirm.poll_on_ws_drop` | With `ws`: also polls while the WebSocket is down. | `false` | `true` |
 | `failover.enabled` | Uses the fallback nodes while `rpc_url` fails. | `false` | `true` |
 | `failover.urls` | Fallback nodes. Not equal to `rpc_url`. | empty | your second provider |
 | `single_account_reads_via_multiple` | Keeps a node error from looking like a missing account. | `false` | `true` |
+
+**Keep `confirm.mode: poll`.** A node's log feed (`logsSubscribe`) can also report a transaction that was only simulated, and that notification looks the same as a real one (reported on Agave 4.5: [agave#17692](https://github.com/anza-xyz/agave/issues/17692)). With `ws` or `hybrid`, a send can then be reported as confirmed, or as failed, before the chain has decided. If your chain runs with `ws` or `hybrid`, set `mode: poll` in `templates/proxy-config.yml` and [apply it](10-running-it.md#change-a-setting).
 
 ## `ethereum_storage`
 

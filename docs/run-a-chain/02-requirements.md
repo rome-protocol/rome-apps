@@ -38,7 +38,7 @@ Database size grows with your chain's history. Hercules does not delete old rows
 | 8000 | Hercules admin RPC | nobody outside the host. It has methods that write. |
 | 5432 | PostgreSQL | proxy and Hercules only |
 | 8899 | Solana RPC | proxy, Hercules, CLI only |
-| 8900 | Solana WebSocket | proxy only |
+| 8900 | Solana WebSocket | proxy and `preflight.sh` only |
 | validator gossip and data ports (`--dynamic-port-range`) | Solana node | the Solana cluster |
 
 ## Software
