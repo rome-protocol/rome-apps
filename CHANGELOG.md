@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.9.1]
+
+Built with `rome-sdk` v0.9.1, `mollusk` v0.9.0 and `rome-evm` at `5ae501d`. The new proxy
+settings are off unless set.
+
+### Added
+- **proxy**: four settings. `logs_by_block_hash`: `eth_getLogs` by block hash.
+  `ethereum_storage.fill_block_fields`: `logsBloom` and non-empty roots on blocks and receipts,
+  computed on read. `shutdown_drain_ms`: on SIGTERM or SIGINT finish the requests and sends in
+  progress, then exit `0`. `transport_errors_as_internal`: a Solana node that gives no answer is
+  `-32603` with no `data`. See `proxy/docs/PROXY.md` §9.8.
+- **run-a-chain kit**: the four settings are on, and the proxy has a stop time of 45 seconds
+  (`stop_grace_period`). Both need the v0.9.1 image. `smoke.sh --read-only` checks `eth_getLogs`
+  by block hash, the full run also reads its own event by block hash, and `preflight.sh`
+  compares the gas mint decimals in the rendered Hercules config with the mint. **Upgrading from
+  v0.9.0:** the guide in your clone does not have these steps yet. Before you start, read page 10,
+  [Upgrades](docs/run-a-chain/10-running-it.md#upgrades), of this release.
+
 ## [0.9.0]
 
 Proxy, Hercules and the Rome Via services brought level with the current Rome deployments.

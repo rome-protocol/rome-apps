@@ -50,7 +50,7 @@ Registration does not check rule 3. A mint with a hook or a fee can be registere
 
 ## Create the mint
 
-You need a Solana keypair with a little SOL to pay: `<PAYER_KEYPAIR>`. Give its full path: later pages use it from other directories. `<HOLDER>` is the address that receives the tokens. [Page 9](09-first-transactions.md#2-give-the-user-gas) takes them from your Solana CLI's default keypair, so use that keypair's address (`solana address`). `<AMOUNT>` is in whole tokens.
+You need a Solana keypair with a little SOL to pay: `<PAYER_KEYPAIR>`. Give its full path: later pages use it from other directories. `<HOLDER>` is the address that receives the tokens. [Page 9](09-first-transactions.md#2-give-the-user-gas) takes them from your Solana CLI's default keypair, so use that keypair's address (`solana address`). `<AMOUNT>` is in whole tokens. Mint at least 1000.
 
 Run these outside the clone of this repository, so that no key file lands in it:
 
@@ -79,7 +79,7 @@ Expected: `Minting <AMOUNT> tokens`, then the token, the recipient and a signatu
 
 For a legacy SPL Token mint, the name and symbol are a Metaplex Token Metadata account, signed by the mint authority. `spl-token initialize-metadata` does not create it. Keep the mint authority until the metadata exists.
 
-The kit has a script for it, [`create-token-metadata.mjs`](../../examples/run-a-chain/create-token-metadata.mjs). It runs inside a `rome-solidity` checkout, which has the library it needs. `<ROME_APPS>` is your clone of this repository. `<MINT_AUTHORITY_KEYPAIR>` is the full path of `mint-authority.json`. Give `--rpc` a URL without an API key.
+The kit has a script for it, [`create-token-metadata.mjs`](../../examples/run-a-chain/create-token-metadata.mjs). It runs inside a `rome-solidity` checkout, which has the library it needs. `<ROME_APPS>` is your clone of this repository. `<MINT_AUTHORITY_KEYPAIR>` is the full path of `mint-authority.json`. Give `--rpc` a URL without an API key: other users of the host can read a command line. If the URL of your hosted node holds a key, leave `--rpc` out of the command and set the URL in the environment first. Type `read -rs SOLANA_RPC_URL && export SOLANA_RPC_URL`, paste the URL, press Enter.
 
 ```bash
 git clone https://github.com/rome-protocol/rome-solidity && cd rome-solidity

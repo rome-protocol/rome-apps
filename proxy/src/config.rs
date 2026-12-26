@@ -282,6 +282,26 @@ pub struct ProxyConfig {
     /// `solana_v1_sender_bound_id` says.
     #[serde(default)]
     pub solana_v1_sender_bound_id_slot: Option<u64>,
+    /// **Default-off.** `eth_getLogs` with `blockHash` answers with the logs of exactly
+    /// that block, with the address and topic filters. `blockHash` with `fromBlock` or
+    /// `toBlock`, or a value that is not a 32-byte hash, is `-32602`; an unknown hash is
+    /// `-32000 unknown block`. Filters and subscriptions are not changed. Off: the key is
+    /// ignored and the latest block answers, as today.
+    #[serde(default)]
+    pub logs_by_block_hash: bool,
+    /// **Default-off (0).** Milliseconds. On SIGTERM or SIGINT: stop accepting, let the
+    /// requests in progress and their sends finish, exit 0 when they are done or when this
+    /// time is up. While set, a send runs in its own task, so it ends even if its client
+    /// disconnects, and `/healthz` answers 503 during the drain. The container stop time
+    /// must be longer. 0 or absent: as today.
+    #[serde(default)]
+    pub shutdown_drain_ms: u64,
+    /// **Default-off.** A failure to reach or get an answer from the Solana node (connect
+    /// error, timeout, io error, HTTP 5xx or 429) reaches the client as `-32603` with a
+    /// short message and no `data`. Reverts, emulation errors, program errors and JSON-RPC
+    /// error answers of the node are unchanged. Nothing is retried. Off: as today.
+    #[serde(default)]
+    pub transport_errors_as_internal: bool,
 }
 
 /// One named pre-instruction profile as written in the proxy config. Unknown
@@ -453,6 +473,18 @@ impl ProxyConfig {
         )
     }
 
+    /// The effective `ethereum_storage.fill_block_fields`: like `receipt_log_index_fix`, a
+    /// `pg_storage` key. Absent means off. Reported in the start-up log only.
+    pub fn fill_block_fields(&self) -> bool {
+        matches!(
+            self.ethereum_storage,
+            EthereumStorageConfig::PgStorage {
+                fill_block_fields: true,
+                ..
+            }
+        )
+    }
+
     /// The effective `ethereum_storage.solana_v1_old_id_lookup`: a
     /// `pg_storage` key (it is parsed by the SDK's `EthereumStorageConfig`, nothing is added
     /// here), so `in_memory` reads off. Absent means off. Reported in the start-up log only.
@@ -484,8 +516,18 @@ impl ProxyConfig {
         Ok(())
     }
 
+    /// The library's entry. The binary calls [`Self::init_with_drain`].
+    #[allow(dead_code)]
     pub async fn init(
         self
+    ) -> anyhow::Result<(ServerHandle, JoinHandle<anyhow::Result<()>>, Option<JoinHandle<anyhow::Result<()>>>, Option<JoinHandle<anyhow::Result<()>>>)> {
+        self.init_with_drain(None).await
+    }
+
+    /// [`Self::init`], with the `shutdown_drain_ms` handle the caller drains on shutdown.
+    pub(crate) async fn init_with_drain(
+        self,
+        drain: Option<crate::shutdown::Drain>,
     ) -> anyhow::Result<(ServerHandle, JoinHandle<anyhow::Result<()>>, Option<JoinHandle<anyhow::Result<()>>>, Option<JoinHandle<anyhow::Result<()>>>)> {
         // Build the async RPC client once and share it across the emulation hot
         // path (indexer / tower / RomeEVMClient). Its `get_account_storage()`
@@ -552,6 +594,17 @@ impl ProxyConfig {
             "ethereum_storage.receipt_log_index_fix={}",
             self.receipt_log_index_fix()
         );
+        tracing::info!(
+            "ethereum_storage.fill_block_fields={}",
+            self.fill_block_fields()
+        );
+        tracing::info!(
+            "logs_by_block_hash={} shutdown_drain_ms={} transport_errors_as_internal={}",
+            self.logs_by_block_hash,
+            self.shutdown_drain_ms,
+            self.transport_errors_as_internal
+        );
+        crate::error::set_transport_errors_as_internal(self.transport_errors_as_internal);
         tracing::info!(
             "solana.single_account_reads_via_multiple={}",
             self.solana.single_account_reads_via_multiple
@@ -760,6 +813,8 @@ impl ProxyConfig {
             .with_strict_filters(self.strict_filters)
             .with_pre_ix(pre_ix_set)
             .with_historical_state_window(historical_state_window)
+            .with_logs_by_block_hash(self.logs_by_block_hash)
+            .with_drain(drain)
             .start_rpc_server(self.proxy_host, self.max_connections, self.max_batch_size)
             .await?;
 
@@ -1160,6 +1215,29 @@ mod tests {
         v["redact_panic_payloads"] = serde_json::json!(true);
         let cfg: ProxyConfig = serde_json::from_value(v).expect("key must deserialize");
         assert!(cfg.redact_panic_payloads);
+    }
+
+    /// `logs_by_block_hash`, `shutdown_drain_ms` and `transport_errors_as_internal` are off
+    /// when absent or misspelled, so an existing config file loads as before.
+    #[test]
+    fn logs_by_hash_drain_and_node_error_settings_default_off_and_parse() {
+        let mut v = minimal_proxy_config_json();
+        v["logs_by_blockhash"] = serde_json::json!(true);
+        v["shutdown_drain"] = serde_json::json!(5000);
+        let cfg: ProxyConfig = serde_json::from_value(v).expect("an unknown key is ignored");
+        assert!(!cfg.logs_by_block_hash);
+        assert_eq!(cfg.shutdown_drain_ms, 0);
+        assert!(!cfg.transport_errors_as_internal);
+        assert!(!cfg.fill_block_fields());
+
+        let mut v = minimal_proxy_config_json();
+        v["logs_by_block_hash"] = serde_json::json!(true);
+        v["shutdown_drain_ms"] = serde_json::json!(5000);
+        v["transport_errors_as_internal"] = serde_json::json!(true);
+        let cfg: ProxyConfig = serde_json::from_value(v).expect("the keys must deserialize");
+        assert!(cfg.logs_by_block_hash);
+        assert_eq!(cfg.shutdown_drain_ms, 5000);
+        assert!(cfg.transport_errors_as_internal);
     }
 
     /// `solana.single_account_reads_via_multiple` is off by default: absent

@@ -13,7 +13,16 @@
 //!   seconds. Buckets tuned for sub-second RPC: 1ms .. 10s.
 //! - `rome_proxy_rpc_in_flight{method}` — gauge, in-flight requests per method.
 
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use anyhow::Context;
 use axum::{
@@ -237,13 +246,24 @@ async fn metrics_handler(State(_): State<Arc<MetricsState>>) -> impl IntoRespons
     }
 }
 
+/// Set once a shutdown drain has started (`shutdown_drain_ms`).
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Make `/healthz` answer 503 from now on.
+pub fn set_draining() {
+    DRAINING.store(true, Ordering::SeqCst);
+}
+
 async fn health_handler() -> impl IntoResponse {
+    if DRAINING.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining");
+    }
     (StatusCode::OK, "ok")
 }
 
 /// Spawn the Axum metrics HTTP server on the given address and return its
 /// JoinHandle. Serves `GET /metrics` (Prometheus exposition) and
-/// `GET /healthz` (200 OK).
+/// `GET /healthz` (200 OK; 503 while a shutdown drain runs).
 pub fn spawn_metrics_server(addr: SocketAddr) -> JoinHandle<anyhow::Result<()>> {
     // Force lazy initialization of the metric handles up-front so that
     // subsequent calls in the middleware don't pay the lock cost twice.

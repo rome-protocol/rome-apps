@@ -36,17 +36,15 @@ The proxy speaks Ethereum JSON-RPC. These are the differences a client is most l
 
 **Block numbers have gaps.** With the kit's [parse mode](07-database-and-hercules.md#parse-mode), block numbers are Solana slots. A skipped slot has no block: `eth_getBlockByNumber` returns `null` for its number, and the next block's parent is the last block before the gap. To walk back through the chain, follow `parentHash`, not the number.
 
-**`eth_getLogs` does not support `blockHash`.** It ignores it and answers from `fromBlock` and `toBlock`, which are `latest` when not given: an empty list, or the logs of another block, with no error. Get the block number with `eth_getBlockByHash` (`null` for an unknown hash), then query with `fromBlock` and `toBlock` set to it.
+**Some block fields are not real.** With the kit's settings:
 
-**Some block fields are not filled.**
-
-- `logsBloom` is always zero, in blocks and in receipts. Do not use it to skip blocks.
-- `transactionsRoot` and `receiptsRoot` are always the root of an empty list (`0x56e81f17...`), also in a block with transactions.
+- `logsBloom` is filled, in blocks and in receipts.
+- `transactionsRoot` and `receiptsRoot` of a block with transactions are a fixed non-empty marker (`0x00..01`), not real tries. A client must not verify them.
 - `stateRoot` is always zero.
 
-A client that checks these fields against the block's content is affected. go-ethereum's `BlockByNumber` and `BlockByHash` return an error for a block with a transaction. Read such a block with raw JSON-RPC: `eth_getBlockByNumber` or `eth_getBlockByHash`.
+go-ethereum's `BlockByNumber` and `BlockByHash` read such blocks, except a block with a deposit (see Deposits below). This needs the kit's settings (`ethereum_storage.fill_block_fields`): without it the blooms are zero, the two roots are those of an empty list, and go-ethereum refuses a block with a transaction.
 
-**Deposits.** A deposit is transaction type `0x7e`. `eth_getBlockByNumber` and `eth_getBlockByHash` show it as type `0x0`; use the receipt to tell a deposit from a transfer. go-ethereum does not know type `0x7e`: its `TransactionByHash` returns an error for a deposit.
+**Deposits.** A deposit is transaction type `0x7e`. `eth_getBlockByNumber` and `eth_getBlockByHash` show it as type `0x0`; use the receipt to tell a deposit from a transfer. go-ethereum does not know type `0x7e`: its `TransactionByHash` returns an error for a deposit, and its `BlockByNumber` and `BlockByHash` return an error for a block with a deposit. Read such a block with raw JSON-RPC: `eth_getBlockByNumber` or `eth_getBlockByHash`.
 
 **Legacy transactions have no `type` field** in `eth_getTransactionByHash` and in blocks with full transactions. Their receipts say `0x0`.
 
@@ -99,6 +97,7 @@ A client that checks these fields against the block's content is affected. go-et
 | `get_logs_max_response_bytes` | Most log bytes one query returns. | no limit | `5000000` |
 | `receipt_log_index_fix` | A receipt's `logIndex` equals the one `eth_getLogs` returns. | `false` | `true` |
 | `solana_v1_old_id_lookup` | Also finds a Solana-wallet transaction by its signing hash. | `false` | `true` |
+| `fill_block_fields` | Fills `logsBloom`, and gives a block with transactions roots that are not those of an empty list ([above](#differences-from-ethereum)). Computed on read. | `false` | `true` |
 
 ## Sending
 
@@ -131,6 +130,15 @@ A client that checks these fields against the block's content is affected. go-et
 | `sender_failure_window_secs` | Window they are counted in. | `600` | default |
 | `sender_cooldown_secs` | Length of the pause. | `600` | default |
 
+## Stops and node errors
+
+| Setting | What it does | Default | Kit |
+|---|---|---|---|
+| `shutdown_drain_ms` | On a stop, finishes the requests and sends in progress for at most this many milliseconds, then exits ([page 10](10-running-it.md#stop-or-restart-the-proxy)). The container stop time must be longer. `0` = off. | `0` | `35000` |
+| `transport_errors_as_internal` | Answers `-32603`, with no `data`, when the Solana node gives no answer. | `false` | `true` |
+
+With the kit's settings a Solana node that gives no answer is `-32603`. A send that timed out may have landed, so look up its receipt before you send it again.
+
 ## Reads
 
 | Setting | What it does | Default | Kit |
@@ -138,6 +146,7 @@ A client that checks these fields against the block's content is affected. go-et
 | `get_logs_max_block_range` | Widest block range for `eth_getLogs` without an address. Wider is `-32005`. | no limit | `10000` |
 | `get_logs_max_block_range_with_address` | Range for queries that name an address. Above 50000 needs `get_logs_index_bounds`. | the line above | `100000` |
 | `get_logs_max_concurrent` | Log queries at once. | no limit | `8` |
+| `logs_by_block_hash` | `eth_getLogs` takes a `blockHash` and answers with the logs of that block. Off, it ignores `blockHash` and reads from `fromBlock` to `toBlock`, which are `latest` when not given. | `false` | `true` |
 | `strict_filters` | Filters and subscriptions never skip a range. | `false` | `true` |
 | `finalized_safe_tags` | Serves the `safe` and `finalized` block tags. | `false` | `true` |
 | `refuse_historical_state` | Rome keeps no per-block state: state reads answer with the latest state. On: a read of an old block is refused instead. | `false` | `true` |

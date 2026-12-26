@@ -96,6 +96,13 @@ check_gas_mint() {
     else
       pass "gas mint decimals: $decimals"
     fi
+    # Hercules reads the rendered file, not .env.
+    if [ "$mint_only" -eq 0 ]; then
+      rendered=$(sed -n 's/^ *gas_mint_decimals: *\([0-9][0-9]*\).*/\1/p' "$CONFIG_DIR/hercules-config.yml" 2>/dev/null)
+      if [ -n "$rendered" ] && [ "$rendered" != "$decimals" ]; then
+        fail "$CONFIG_DIR/hercules-config.yml has gas_mint_decimals $rendered, the mint has $decimals: fix .env, then ./render.sh"
+      fi
+    fi
     if jq -e '[.value.data.parsed.info.extensions[]? |
         select((.extension == "transferHook" and (.state.programId // null) != null) or
                (.extension == "transferFeeConfig" and
@@ -164,7 +171,7 @@ case $ROME_APPS_NETWORK in
   *) fail "ROME_APPS_NETWORK must be testnet or mainnet, not $ROME_APPS_NETWORK" ;;
 esac
 case $ROME_APPS_VERSION in
-  *-testnet | *-mainnet) fail "ROME_APPS_VERSION is the release only (for example v0.9.0): the network goes in ROME_APPS_NETWORK" ;;
+  *-testnet | *-mainnet) fail "ROME_APPS_VERSION is the release only (for example v0.9.1): the network goes in ROME_APPS_NETWORK" ;;
 esac
 [ "$fails" -eq 0 ] || exit 1
 

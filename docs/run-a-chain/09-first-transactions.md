@@ -110,7 +110,7 @@ Back in `examples/run-a-chain`. Put the keystore password in a file that only yo
 ETH_KEYSTORE_ACCOUNT=deployer ETH_PASSWORD=<PASSWORD_FILE> ./smoke.sh
 ```
 
-It checks the chain id, the program build, the gas mint, the block height, the price, a transfer and a contract that emits a 12,000-byte event. The large event is the proof that your node and indexer keep long logs.
+It checks the chain id, the program build, the gas mint, the block height, the price, `eth_getLogs` by block hash, a transfer and a contract that emits a 12,000-byte event. The large event is the proof that your node and indexer keep long logs.
 
 ## Before you port contracts
 

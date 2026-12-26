@@ -177,6 +177,12 @@ pub struct Proxy {
     /// `refuse_historical_state`: **default-off** (`None`). `Some` only when the
     /// switch is on; state reads naming a block older than the window are refused.
     pub(crate) historical_state: Option<Arc<crate::historical::HistoricalState>>,
+    /// `logs_by_block_hash`: **default-off**. When true, `eth_getLogs` with a `blockHash`
+    /// answers with the logs of that block; when false the key is ignored, as before.
+    pub(crate) logs_by_block_hash: bool,
+    /// `shutdown_drain_ms`: **default-off** (`None`). `Some` when the proxy drains on
+    /// shutdown: sends then run in their own task and are counted (see [`crate::shutdown`]).
+    pub(crate) drain: Option<crate::shutdown::Drain>,
 }
 
 impl Proxy {
@@ -219,6 +225,37 @@ impl Proxy {
             strict_filters: false,
             pre_ix: None,
             historical_state: None,
+            logs_by_block_hash: false,
+            drain: None,
+        }
+    }
+
+    /// `logs_by_block_hash`: `false` keeps today's `eth_getLogs`.
+    pub fn with_logs_by_block_hash(mut self, on: bool) -> Self {
+        self.logs_by_block_hash = on;
+        self
+    }
+
+    /// `shutdown_drain_ms`: `None` keeps today's behavior.
+    pub fn with_drain(mut self, drain: Option<crate::shutdown::Drain>) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    /// A send that a shutdown drain waits for. With `shutdown_drain_ms` on it runs in
+    /// its own task, so it ends even if the client disconnects; off, it is `send` itself.
+    pub(crate) fn drainable<T: Send + 'static>(
+        &self,
+        send: impl std::future::Future<Output = crate::error::Result<T>> + Send + 'static,
+    ) -> impl std::future::Future<Output = crate::error::Result<T>> + Send + 'static {
+        let drain = self.drain.clone();
+        async move {
+            match drain {
+                None => send.await,
+                Some(drain) => drain.run_send(send).await.unwrap_or_else(|| {
+                    Err(crate::error::ApiError::custom("send task failed"))
+                }),
+            }
         }
     }
 
@@ -456,12 +493,25 @@ impl Proxy {
         );
 
         let redactor = self.redactor.clone();
+        if let Some(drain) = self.drain.clone() {
+            let (handle, _) = crate::shutdown::serve(
+                host,
+                max_conn,
+                max_batch,
+                redactor,
+                drain,
+                self.into_rpc_module(),
+            )
+            .await?;
+            return Ok(handle);
+        }
         let metrics_layer = RpcServiceBuilder::new()
             .layer_fn(|service| MetricsMiddleware { service })
             .layer_fn(move |service| crate::redact::RedactMiddleware {
                 service,
                 redactor: redactor.clone(),
-            });
+            })
+            .layer_fn(|service| crate::node_panic::NodePanicMiddleware { service });
 
         // `max_connections` is a global connection cap and `max_batch_size`
         // bounds the calls one request can fan out to. Per-IP rate limiting
@@ -474,11 +524,15 @@ impl Proxy {
             .await
             .context("Unable to start the RPC server")?;
 
+        Ok(rpc.start(self.into_rpc_module()))
+    }
+
+    /// Every method the proxy serves.
+    fn into_rpc_module(self) -> RpcModule<()> {
         let mut module = RpcModule::new(());
         module.merge(EthServer::into_rpc(self.clone())).unwrap();
         module.merge(RomeServer::into_rpc(self)).unwrap();
-
-        Ok(rpc.start(module))
+        module
     }
 }
 

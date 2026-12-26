@@ -140,6 +140,29 @@ else
   fail "no gas price ${WHY}"
 fi
 
+# With logs_by_block_hash on, an unknown hash is an error; off, the hash is ignored.
+if call eth_getLogs "[{\"blockHash\":\"0x$(printf '%064d' 0)\"}]"; then
+  warn "eth_getLogs ignores blockHash: logs_by_block_hash is off"
+elif [ "$WHY" != "-32000 unknown block" ]; then
+  warn "eth_getLogs by blockHash: $WHY"
+else
+  # A block with a log among the last 1000 when there is one, else the current block.
+  first=${first:-0}
+  n=$(printf '0x%x' "$first")
+  if call eth_getLogs "[{\"fromBlock\":\"$(printf '0x%x' $((first > 1000 ? first - 1000 : 0)))\",\"toBlock\":\"$n\"}]"; then
+    n=$(jq -r --arg n "$n" 'last.blockNumber // $n' <<<"$RESULT")
+  fi
+  hash='' by_range='' by_hash=''
+  call eth_getBlockByNumber "[\"$n\",false]" && hash=$(jq -r '.hash // empty' <<<"$RESULT")
+  call eth_getLogs "[{\"fromBlock\":\"$n\",\"toBlock\":\"$n\"}]" && by_range=$(jq -cS . <<<"$RESULT")
+  [ -z "$hash" ] || ! call eth_getLogs "[{\"blockHash\":\"$hash\"}]" || by_hash=$(jq -cS . <<<"$RESULT")
+  if [ -n "$by_range" ] && [ "$by_hash" = "$by_range" ]; then
+    pass "eth_getLogs by blockHash equals the range answer (block $((n)), $(jq length <<<"$by_range") logs)"
+  else
+    fail "eth_getLogs by blockHash differs from the range answer for block $((n)) ${WHY}"
+  fi
+fi
+
 if [ "$read_only" -eq 1 ]; then
   done_
 fi
@@ -196,6 +219,12 @@ if send "$contract"; then
     pass "eth_getLogs returns the event"
   else
     fail "eth_getLogs does not return the event ${WHY}"
+  fi
+  if call eth_getLogs "[{\"address\":\"$contract\",\"blockHash\":\"$(jq -r '.blockHash' <<<"$RECEIPT")\"}]" &&
+    [ "$(jq -r 'length' <<<"$RESULT")" = 1 ]; then
+    pass "eth_getLogs by blockHash returns the event"
+  else
+    warn "eth_getLogs by blockHash does not return the event: is logs_by_block_hash on?"
   fi
 else
   fail "no successful receipt for the large event: check the node's log limit and the Hercules log"

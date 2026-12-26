@@ -4,10 +4,12 @@ mod batching;
 mod cli;
 mod config;
 mod metrics;
+mod node_panic;
 mod panic_hook;
 mod proxy;
 mod read_pool;
 mod redact;
+mod shutdown;
 mod error;
 mod filters;
 mod guards;
@@ -17,6 +19,7 @@ use self::cli::Cli;
 use anyhow::anyhow;
 use clap::Parser;
 use rome_obs::Otel;
+use std::time::Duration;
 use tokio::signal;
 
 
@@ -53,11 +56,17 @@ fn main() -> anyhow::Result<()> {
     }
 
     let blocking = max_blocking_threads(config.batching.as_ref().map(|b| b.pack_concurrency));
+    let drains = config.shutdown_drain_ms > 0;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .max_blocking_threads(blocking)
         .build()?;
-    runtime.block_on(run(config, blocking))
+    let result = runtime.block_on(run(config, blocking));
+    if drains {
+        // Work the drain gave up on must not delay the exit.
+        runtime.shutdown_background();
+    }
+    result
 }
 
 async fn run(config: config::ProxyConfig, blocking: usize) -> anyhow::Result<()> {
@@ -65,28 +74,50 @@ async fn run(config: config::ProxyConfig, blocking: usize) -> anyhow::Result<()>
     Otel::init_from_env("proxy").map_err(|e| anyhow!(e.to_string()))?;
     tracing::info!("tokio max_blocking_threads = {blocking}");
 
-    let (_server, clock_jh, price_jh, metrics_jh) = config.init().await?;
+    // `shutdown_drain_ms`: 0 (the default) is off.
+    let drain = (config.shutdown_drain_ms > 0).then(shutdown::Drain::new);
+    let drain_limit = Duration::from_millis(config.shutdown_drain_ms);
+    let (server, clock_jh, price_jh, metrics_jh) = config.init_with_drain(drain.clone()).await?;
+    let signals = drain.is_some().then(shutdown::signals).transpose()?;
+
+    // How the proxy ends on request. Off: ctrl-c ends it with an error. On: SIGTERM or
+    // SIGINT drain it and it ends without one.
+    let asked_to_stop = async move {
+        match drain.zip(signals) {
+            None => {
+                let _server = server;
+                let _ = signal::ctrl_c().await;
+                Err(anyhow!("Shutdown proxy.."))
+            }
+            Some((drain, signalled)) => {
+                signalled.await;
+                shutdown::finish(server, &drain, drain_limit).await;
+                Ok(())
+            }
+        }
+    };
+    tokio::pin!(asked_to_stop);
 
     match (price_jh, metrics_jh) {
         (Some(price_jh), Some(metrics_jh)) => tokio::select! {
             res = clock_jh => anyhow::bail!("SolanaClockIndexer exited: {:?}", res),
             res = price_jh => anyhow::bail!("PriceManager exited: {:?}", res),
             res = metrics_jh => anyhow::bail!("MetricsServer exited: {:?}", res),
-            _ = signal::ctrl_c() => anyhow::bail!("Shutdown proxy.."),
+            end = &mut asked_to_stop => end,
         },
         (Some(price_jh), None) => tokio::select! {
             res = clock_jh => anyhow::bail!("SolanaClockIndexer exited: {:?}", res),
             res = price_jh => anyhow::bail!("PriceManager exited: {:?}", res),
-            _ = signal::ctrl_c() => anyhow::bail!("Shutdown proxy.."),
+            end = &mut asked_to_stop => end,
         },
         (None, Some(metrics_jh)) => tokio::select! {
             res = clock_jh => anyhow::bail!("SolanaClockIndexer exited: {:?}", res),
             res = metrics_jh => anyhow::bail!("MetricsServer exited: {:?}", res),
-            _ = signal::ctrl_c() => anyhow::bail!("Shutdown proxy.."),
+            end = &mut asked_to_stop => end,
         },
         (None, None) => tokio::select! {
             res = clock_jh => anyhow::bail!("SolanaClockIndexer exited: {:?}", res),
-            _ = signal::ctrl_c() => anyhow::bail!("Shutdown proxy.."),
+            end = &mut asked_to_stop => end,
         },
     }
 }

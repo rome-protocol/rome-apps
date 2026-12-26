@@ -83,6 +83,8 @@ services:
   proxy:
     image: *image
     restart: unless-stopped
+    # Longer than shutdown_drain_ms (35 s), so that a stop can finish the requests in progress.
+    stop_grace_period: 45s
     user: "${KEYS_UID:-1000}:${KEYS_GID:-1000}"
     environment:
       SERVICE_NAME: proxy

@@ -130,3 +130,14 @@ test("a key file that is not a keypair is refused without quoting it", () => {
     rmSync(folder, { recursive: true, force: true });
   }
 });
+
+test("without --rpc the URL is SOLANA_RPC_URL", () => {
+  const script = fileURLToPath(new URL("./create-token-metadata.mjs", import.meta.url));
+  const start = (url) =>
+    spawnSync(process.execPath, [script, "--mint", mint.toBase58()], {
+      encoding: "utf8",
+      env: { ...process.env, SOLANA_RPC_URL: url },
+    }).stderr;
+  assert.equal(start("http://127.0.0.1:1"), "error: --mint-authority is required\n");
+  assert.equal(start(""), "error: --rpc is required\n");
+});

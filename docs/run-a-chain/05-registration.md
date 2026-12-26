@@ -6,11 +6,11 @@ Only Rome can register a chain. The program accepts the registration instruction
 
 Registration is permanent. So check first that no chain on the program has your chain id.
 
-- Devnet program: `RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf`. This read works with the image `ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet`.
+- Devnet program: `RPTWwELXAY4KC9ZPHhaxp7Sq1hHtU3HNEgLbSegCcWf`. This read works with the image `ghcr.io/rome-protocol/rome-apps:v0.9.1-testnet`.
 - Mainnet-beta: Ask Rome for the program id before you choose a chain id.
 
 ```bash
-docker run --rm --entrypoint ./cli ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet \
+docker run --rm --entrypoint ./cli ghcr.io/rome-protocol/rome-apps:v0.9.1-testnet \
   -p <PROGRAM_ID> -u <SOLANA_RPC_URL> get-rollups
 ```
 
@@ -27,8 +27,6 @@ Also look in Rome's public chain list, <https://github.com/rome-protocol/rome-re
 | Gas mint address on that cluster | `<GAS_MINT>` |
 | Single state | `true` |
 
-Send these four values to your contact at Rome Protocol. If you have none yet, use this form: <https://forms.gle/FTqouv1govNVEC9U7>.
-
 The mint must already exist on that cluster. Registration reads it.
 
 **Check the mint before you send it.** Registration binds it to your chain id permanently, and it does not check for a transfer hook or a transfer fee. In [`examples/run-a-chain`](../../examples/run-a-chain/README.md):
@@ -38,6 +36,8 @@ SOLANA_RPC_URL='<SOLANA_RPC_URL>' GAS_MINT=<GAS_MINT> ./preflight.sh --mint
 ```
 
 Expected: `0 failed`. It proves [the three mint rules](04-gas-token.md#mint-rules-the-program-enforces). Read every `WARN` line.
+
+Send these four values to your contact at Rome Protocol. If you have none yet, use this form: <https://forms.gle/FTqouv1govNVEC9U7>.
 
 ## What Rome returns
 
@@ -55,7 +55,7 @@ Every release has two images, one for each network build of the program:
 | Solana devnet | `testnet` | `testnet` | `ghcr.io/rome-protocol/rome-apps:<VERSION>-testnet` |
 | Solana mainnet-beta | `mainnet` | `mainnet` | `ghcr.io/rome-protocol/rome-apps:<VERSION>-mainnet` |
 
-`<VERSION>` is the release with its `v`, for example `v0.9.0`. There is no tag without the suffix, and no `-devnet` tag. The two images differ in the registration key compiled into them, the same as the two program builds. `get-program-build-info` below shows the build of your program. The kit takes `ROME_APPS_VERSION` and `ROME_APPS_NETWORK` from `.env`, and `./preflight.sh` compares the network with the program.
+`<VERSION>` is the release with its `v`, for example `v0.9.1`. There is no tag without the suffix, and no `-devnet` tag. The two images differ in the registration key compiled into them, the same as the two program builds. `get-program-build-info` below shows the build of your program. The kit takes `ROME_APPS_VERSION` and `ROME_APPS_NETWORK` from `.env`, and `./preflight.sh` compares the network with the program.
 
 ## Confirm it on-chain
 

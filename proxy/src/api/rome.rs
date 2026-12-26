@@ -13,13 +13,14 @@ use {
     rome_sdk::rome_evm_client::{
         emulator,
         error::RomeEvmError,
+        read_watch::ReadWatch,
         rome_evm::{state::pda::Pda, H160 as RomeH160},
         tx::{
             pre_ix::{emulate_call_accounts_after, RpcBoundedReader},
             TxBuilder,
         },
         util::RomeEvmUtil,
-        BuildInfo, RomeEVMClient,
+        AccountStorage, BuildInfo, RomeEVMClient,
     },
     serde::{Deserialize, Deserializer, Serialize, Serializer},
     solana_sdk::{
@@ -371,6 +372,12 @@ impl RomeServer for Proxy {
         let chain_id = self.rome_evm_client.chain_id();
         let payer_key = payer.0;
 
+        // `transport_errors_as_internal`: a failed read can end here in a panic, a revert
+        // or a shorter account list, so the reads themselves are watched.
+        let watch = ReadWatch::new(storage);
+        let storage: std::sync::Arc<dyn AccountStorage> = watch.clone();
+        let sliced = reader.as_ref().map(RpcBoundedReader::unanswered_reads);
+
         // The After branch's reader uses `Handle::block_on`: with no read pool it
         // runs under `spawn_blocking`; the Old path stays inline as before.
         let vec = self
@@ -480,7 +487,16 @@ impl RomeServer for Proxy {
                     Ok(vec)
                 },
             )
-            .await?;
+            .await;
+
+        let unanswered = watch.unanswered()
+            || sliced.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+        if unanswered && crate::error::transport_errors_as_internal() {
+            return Err(ApiError::node_unanswered(
+                "rome_emulateCallAccounts: an account read got no answer",
+            ));
+        }
+        let vec = vec?;
 
         tracing::info!("rome_emulate_call_accounts: {:?}", vec);
 
@@ -667,6 +683,7 @@ impl RomeServer for Proxy {
                 .await
                 .map_err(ApiError::from)
         };
+        let send = self.drainable(send);
         let result: Result<TxHash> = match guard_target {
             // A guard is on: run the send in its own task so a client that
             // disconnects mid-request cannot skip recording the failure.
@@ -695,9 +712,10 @@ impl RomeServer for Proxy {
             .get_latest_blockhash()
             .await
             .map_err(|error| {
-                ApiError::RomeEvmError(RomeEvmError::Custom(format!(
-                    "get_latest_blockhash for external V1 composition: {error}"
-                )))
+                ApiError::solana_call(
+                    format!("get_latest_blockhash for external V1 composition: {error}"),
+                    &error,
+                )
             })?;
         // The id comes from the SDK (the signing hash, or the sender-bound id once in force);
         // the proxy never hashes the body itself.
@@ -727,9 +745,10 @@ impl RomeServer for Proxy {
             .get_latest_blockhash()
             .await
             .map_err(|error| {
-                ApiError::RomeEvmError(RomeEvmError::Custom(format!(
-                    "get_latest_blockhash for external V1 composition: {error}"
-                )))
+                ApiError::solana_call(
+                    format!("get_latest_blockhash for external V1 composition: {error}"),
+                    &error,
+                )
             })?;
         let composed = self
             .rome_evm_client
@@ -764,9 +783,10 @@ impl RomeServer for Proxy {
             .get_latest_blockhash()
             .await
             .map_err(|error| {
-                ApiError::RomeEvmError(RomeEvmError::Custom(format!(
-                    "get_latest_blockhash for external V1 deposit: {error}"
-                )))
+                ApiError::solana_call(
+                    format!("get_latest_blockhash for external V1 deposit: {error}"),
+                    &error,
+                )
             })?;
         let transaction = match selected {
             Selected::Old => self
@@ -834,11 +854,15 @@ impl RomeServer for Proxy {
         // Submit in plan order. The user's wallet remains fee payer and sole
         // signer on every transaction; this proxy only transports confirmed
         // user-authorized wire messages and never substitutes a payer lane.
-        self.rome_evm_client
-            .solana()
-            .send_and_confirm_signed_plan(&decoded)
-            .await
-            .map_err(ApiError::from)
+        let client = std::sync::Arc::clone(&self.rome_evm_client);
+        self.drainable(async move {
+            client
+                .solana()
+                .send_and_confirm_signed_plan(&decoded)
+                .await
+                .map_err(ApiError::from)
+        })
+        .await
     }
 
     #[tracing::instrument(name = "proxy::relay_unsigned_v1", skip(self, rlp))]
@@ -867,6 +891,7 @@ impl RomeServer for Proxy {
                 .await
                 .map_err(ApiError::from)
         };
+        let send = self.drainable(send);
         let result: Result<TxHash> = match guard_target {
             // A guard is on: run the send in its own task so a client that
             // disconnects mid-request cannot skip recording the failure.
@@ -1248,15 +1273,30 @@ impl Proxy {
             }]
         });
 
-        let res: GetTxResponse = http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ApiError::Custom(format!("solana RPC: {}", e)))?
-            .json()
-            .await
-            .map_err(|e| ApiError::Custom(format!("solana RPC decode: {}", e)))?;
+        // `transport_errors_as_internal`: no reply, a reply cut short, HTTP 5xx and 429
+        // are a node that gave no answer.
+        let internal = crate::error::transport_errors_as_internal();
+        let unanswered = |cause: String| ApiError::node_unanswered(cause);
+        let res = http.post(&url).json(&body).send().await.map_err(|e| {
+            let cause = format!("solana RPC: {}", e);
+            if internal && !e.is_builder() && !e.is_redirect() {
+                unanswered(cause)
+            } else {
+                ApiError::Custom(cause)
+            }
+        })?;
+        let status = res.status();
+        if internal && (status.as_u16() == 429 || status.is_server_error()) {
+            return Err(unanswered(format!("solana RPC: HTTP status {status}")));
+        }
+        let res: GetTxResponse = res.json().await.map_err(|e| {
+            let cause = format!("solana RPC decode: {}", e);
+            if internal && status.is_success() {
+                unanswered(cause)
+            } else {
+                ApiError::Custom(cause)
+            }
+        })?;
 
         Ok(res
             .result

@@ -1,11 +1,48 @@
 use {
     jsonrpsee::types::{error::{CALL_EXECUTION_FAILED_CODE, INTERNAL_ERROR_CODE}, ErrorObjectOwned},
-    rome_sdk::rome_evm_client::{
-        error::RomeEvmError, rome_evm::{error::RomeProgramError, state::aux::revert_msg,},
+    rome_sdk::{
+        rome_evm_client::{
+            error::RomeEvmError, rome_evm::{error::RomeProgramError, state::aux::revert_msg,},
+        },
+        rome_solana::{
+            failover::{no_answer_from_node, no_answer_text},
+            redact::redact_urls_in,
+        },
     },
     solana_client::client_error::ClientError,
+    std::sync::atomic::{AtomicBool, Ordering},
     thiserror::Error,
 };
+
+/// `transport_errors_as_internal`: the whole message of a request that failed because the
+/// Solana node gave no answer. The cause goes to the log only.
+pub const NODE_FAILED_MESSAGE: &str = "Solana node request failed";
+
+static TRANSPORT_ERRORS_AS_INTERNAL: AtomicBool = AtomicBool::new(false);
+
+/// `transport_errors_as_internal`, set once at start-up. Off (the default): every error
+/// is mapped as before.
+pub fn set_transport_errors_as_internal(on: bool) {
+    TRANSPORT_ERRORS_AS_INTERNAL.store(on, Ordering::Relaxed);
+}
+
+/// Whether `transport_errors_as_internal` is on.
+pub fn transport_errors_as_internal() -> bool {
+    TRANSPORT_ERRORS_AS_INTERNAL.load(Ordering::Relaxed)
+}
+
+/// The error a client gets when the Solana node gave no answer.
+pub fn node_failed_object() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(INTERNAL_ERROR_CODE, NODE_FAILED_MESSAGE, None::<String>)
+}
+
+/// Whether a panic came from a Solana node that gave no answer. The payload is only
+/// tested, never kept.
+pub fn panicked_on_no_answer(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload
+        .downcast_ref::<String>()
+        .is_some_and(|text| no_answer_text(text))
+}
 
 /// Standard "limit exceeded" JSON-RPC code (Infura/Alchemy/geth) for
 /// eth_getLogs queries that match too many results or span too many blocks.
@@ -54,42 +91,58 @@ pub enum ApiError {
 
 impl From<ApiError> for ErrorObjectOwned {
     fn from(e: ApiError) -> ErrorObjectOwned {
-        match e {
-            ApiError::ResponseFailed(e) => e,
-            ApiError::RomeEvmError(RomeEvmError::EmulationRevert(mes, hex)) => {
-                ErrorObjectOwned::owned(3, mes, Some(hex))
-            }
-            ApiError::RomeEvmError(RomeEvmError::EmulationError(err)) => {
-                ErrorObjectOwned::owned(3, err, None::<String>)
-            }
-            ApiError::RomeEvmError(RomeEvmError::RomeProgramError(err)) => {
-                let data = revert_msg(err.to_string());
-                let hex = format!("0x{}", hex::encode(data));
-                ErrorObjectOwned::owned(3, err.to_string(), Some(hex))
-            }
-            ApiError::SolanaClientError(err) => {
-                ErrorObjectOwned::owned(INTERNAL_ERROR_CODE, err.to_string(), None::<String>)
-            }
-            ApiError::RomeProgramError(err) => {
-                let data = revert_msg(err.to_string());
-                let hex = format!("0x{}", hex::encode(data));
-                ErrorObjectOwned::owned(3, err.to_string(), Some(hex))
-            }
-            ApiError::RomeEvmError(RomeEvmError::Custom(msg)) if is_pre_ix_input_error(&msg) => {
-                ErrorObjectOwned::owned(INVALID_PARAMS_CODE, msg, None::<String>)
-            }
-            ApiError::RomeEvmError(RomeEvmError::Custom(msg))
-                if msg.contains("get_logs") && msg.contains(GET_LOGS_OVERFLOW_MARKER) =>
-            {
-                ErrorObjectOwned::owned(LOGS_LIMIT_EXCEEDED_CODE, msg, None::<String>)
-            }
-            // Catch-all: surface the error's Display instead of an empty string.
-            // Unmatched typed variants (TooManyAccounts, NoFreeHolders,
-            // HeapExhausted, …) otherwise reach tooling as a blank JSON-RPC
-            // message, which cast/forge/MetaMask render as nothing.
-            other => {
-                ErrorObjectOwned::owned(CALL_EXECUTION_FAILED_CODE, other.to_string(), None::<String>)
-            }
+        to_error_object(e, transport_errors_as_internal())
+    }
+}
+
+/// The JSON-RPC error a client gets for `e`.
+fn to_error_object(e: ApiError, transport_errors_as_internal: bool) -> ErrorObjectOwned {
+    if transport_errors_as_internal && e.is_no_answer_from_node() {
+        tracing::warn!("{NODE_FAILED_MESSAGE}: {}", redact_urls_in(&e.to_string()));
+        return node_failed_object();
+    }
+    // A mark only `transport_errors_as_internal` reads: off, the error it holds is mapped.
+    let e = match e {
+        ApiError::RomeEvmError(RomeEvmError::ReadUnanswered(inner)) => {
+            ApiError::RomeEvmError(*inner)
+        }
+        other => other,
+    };
+    match e {
+        ApiError::ResponseFailed(e) => e,
+        ApiError::RomeEvmError(RomeEvmError::EmulationRevert(mes, hex)) => {
+            ErrorObjectOwned::owned(3, mes, Some(hex))
+        }
+        ApiError::RomeEvmError(RomeEvmError::EmulationError(err)) => {
+            ErrorObjectOwned::owned(3, err, None::<String>)
+        }
+        ApiError::RomeEvmError(RomeEvmError::RomeProgramError(err)) => {
+            let data = revert_msg(err.to_string());
+            let hex = format!("0x{}", hex::encode(data));
+            ErrorObjectOwned::owned(3, err.to_string(), Some(hex))
+        }
+        ApiError::SolanaClientError(err) => {
+            ErrorObjectOwned::owned(INTERNAL_ERROR_CODE, err.to_string(), None::<String>)
+        }
+        ApiError::RomeProgramError(err) => {
+            let data = revert_msg(err.to_string());
+            let hex = format!("0x{}", hex::encode(data));
+            ErrorObjectOwned::owned(3, err.to_string(), Some(hex))
+        }
+        ApiError::RomeEvmError(RomeEvmError::Custom(msg)) if is_pre_ix_input_error(&msg) => {
+            ErrorObjectOwned::owned(INVALID_PARAMS_CODE, msg, None::<String>)
+        }
+        ApiError::RomeEvmError(RomeEvmError::Custom(msg))
+            if msg.contains("get_logs") && msg.contains(GET_LOGS_OVERFLOW_MARKER) =>
+        {
+            ErrorObjectOwned::owned(LOGS_LIMIT_EXCEEDED_CODE, msg, None::<String>)
+        }
+        // Catch-all: surface the error's Display instead of an empty string.
+        // Unmatched typed variants (TooManyAccounts, NoFreeHolders,
+        // HeapExhausted, …) otherwise reach tooling as a blank JSON-RPC
+        // message, which cast/forge/MetaMask render as nothing.
+        other => {
+            ErrorObjectOwned::owned(CALL_EXECUTION_FAILED_CODE, other.to_string(), None::<String>)
         }
     }
 }
@@ -116,6 +169,32 @@ impl ApiError {
     pub fn custom(msg: impl Into<String>) -> Self {
         Self::Custom(msg.into())
     }
+
+    /// A request the proxy itself sees the node not answer. `cause` goes to the log only.
+    pub fn node_unanswered(cause: impl Into<String>) -> Self {
+        Self::RomeEvmError(RomeEvmError::SolanaTransport(cause.into()))
+    }
+
+    /// A failed Solana call whose message is built by the proxy: the error still says
+    /// whether the node answered.
+    pub fn solana_call(message: String, error: &ClientError) -> Self {
+        Self::RomeEvmError(if no_answer_from_node(error) {
+            RomeEvmError::SolanaTransport(message)
+        } else {
+            RomeEvmError::Custom(message)
+        })
+    }
+
+    /// The Solana node could not be reached or gave no usable answer.
+    fn is_no_answer_from_node(&self) -> bool {
+        match self {
+            Self::RomeEvmError(e) => e.is_no_answer_from_node(),
+            Self::SolanaClientError(e) => no_answer_from_node(e),
+            Self::RomeProgramError(RomeProgramError::RpcClientError(e)) => no_answer_from_node(e),
+            Self::Custom(text) => no_answer_text(text),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -128,6 +207,85 @@ mod tests {
     //! Infura/Alchemy/geth emit — it must NOT surface as a generic
     //! call-execution failure.
     use super::*;
+
+    /// `transport_errors_as_internal`: a node that gave no answer is -32603 with no data,
+    /// whichever variant carries it. Off, and for every other error, nothing changes.
+    #[test]
+    fn a_node_that_gave_no_answer_maps_to_internal_error() {
+        use solana_client::client_error::ClientErrorKind;
+        let io = || {
+            ClientError::from(ClientErrorKind::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )))
+        };
+        let carriers = || {
+            let panic_text = format!(
+                "task 1 panicked with message \"error to get balance: {:?}\"",
+                RomeProgramError::RpcClientError(io())
+            );
+            vec![
+                ApiError::SolanaClientError(io()),
+                ApiError::RomeProgramError(RomeProgramError::RpcClientError(io())),
+                ApiError::RomeEvmError(RomeEvmError::from(io())),
+                ApiError::RomeEvmError(RomeEvmError::from(RomeProgramError::RpcClientError(io()))),
+                ApiError::RomeEvmError(RomeEvmError::EmulationError(panic_text.clone())),
+                ApiError::RomeEvmError(RomeEvmError::SolanaTransport("send".into())),
+                ApiError::solana_call("get_latest_blockhash: x".into(), &io()),
+                ApiError::Custom(panic_text),
+            ]
+        };
+        for e in carriers() {
+            let shown = e.to_string();
+            let obj = to_error_object(e, true);
+            assert_eq!(obj.code(), INTERNAL_ERROR_CODE, "{shown}");
+            assert_eq!(obj.message(), NODE_FAILED_MESSAGE, "{shown}");
+            assert!(obj.data().is_none(), "{shown}");
+        }
+        // Off: the codes are those of before.
+        let off = to_error_object(
+            ApiError::RomeEvmError(RomeEvmError::from(RomeProgramError::RpcClientError(io()))),
+            false,
+        );
+        assert_eq!(off.code(), 3);
+        assert!(off.data().is_some());
+
+        let answered = ClientError::from(ClientErrorKind::Custom("preflight failure".into()));
+        for e in [
+            ApiError::RomeEvmError(RomeEvmError::EmulationRevert(
+                "execution reverted".into(),
+                "0x08c379a0".into(),
+            )),
+            ApiError::RomeEvmError(RomeEvmError::EmulationError("StepLimitReached".into())),
+            ApiError::RomeProgramError(RomeProgramError::InsufficientLamports(
+                Default::default(),
+                1,
+            )),
+            ApiError::SolanaClientError(answered),
+            ApiError::custom("boom"),
+        ] {
+            let shown = e.to_string();
+            let on = to_error_object(e, true);
+            assert_ne!(on.message(), NODE_FAILED_MESSAGE, "{shown}");
+        }
+    }
+
+    /// The revert a precompile makes of a failed read: -32603 with the setting on; off,
+    /// the code, message and data of the revert, as before.
+    #[test]
+    fn a_revert_after_an_unanswered_read_maps_by_the_setting() {
+        let revert =
+            || RomeEvmError::EmulationRevert("execution reverted: x".into(), "0x01".into());
+        let marked = || ApiError::RomeEvmError(revert().after_reads(true));
+        let on = to_error_object(marked(), true);
+        assert_eq!(on.code(), INTERNAL_ERROR_CODE);
+        assert!(on.data().is_none());
+        let off = to_error_object(marked(), false);
+        let before = to_error_object(ApiError::RomeEvmError(revert()), false);
+        assert_eq!(off.code(), before.code());
+        assert_eq!(off.message(), before.message());
+        assert_eq!(off.data().map(|d| d.get()), before.data().map(|d| d.get()));
+    }
 
     /// Pre-instruction errors the caller's input causes are -32602; a revert
     /// stays code 3; an upstream read failure keeps the generic code.
