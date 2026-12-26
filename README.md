@@ -133,8 +133,8 @@ sequenceDiagram
 ### Design principles
 
 - **Standard Ethereum JSON-RPC.** A client using ethers.js, viem, web3.py or Hardhat can
-  point at the Proxy and every standard method works without Rome-specific changes.
-  Standard `eth_*` method shapes are never altered.
+  point at the Proxy and use the standard `eth_*` methods without Rome-specific changes,
+  apart from the [differences from Ethereum](docs/run-a-chain/08-proxy.md#differences-from-ethereum).
 - **Rome features live under `rome_*`.** Extensions such as `rome_emulateTx` or
   `rome_getResources` are opt-in additions; they never replace an `eth_*` method.
 - **Hercules translates faithfully.** Blocks produced from Rome execution are Ethereum-style
@@ -199,8 +199,8 @@ build together. This release was built and tested with:
 
 | Repository | Revision |
 |---|---|
-| `rome-apps` | `v0.9.0` |
-| `rome-sdk` | `v0.9.0` |
+| `rome-apps` | `v0.9.1` |
+| `rome-sdk` | `v0.9.1` |
 | `rome-evm` | `5ae501d` |
 | `mollusk` | `v0.9.0` |
 
@@ -301,7 +301,7 @@ DOCKER_BUILDKIT=1 docker build --platform linux/amd64 \
 
 Each release tag `v*` publishes two images, one per network build:
 `ghcr.io/rome-protocol/rome-apps:<version>-testnet` and `…:<version>-mainnet` (for example
-`v0.9.0-mainnet`; there is no tag without the suffix). The suffix is the build of the on-chain
+`v0.9.1-mainnet`; there is no tag without the suffix). The suffix is the build of the on-chain
 program the image goes with, not the name of a Solana cluster: `-testnet` for a program built
 with the `testnet` feature, as on Solana devnet, and `-mainnet` for Solana mainnet-beta. The image labels `rome.*.revision`
 name the four source commits, and
@@ -465,8 +465,8 @@ Implements the standard [Ethereum JSON-RPC API](https://ethereum.org/en/develope
 `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_sendRawTransaction`,
 `eth_getTransactionByHash` / `…ByBlockHashAndIndex` / `…ByBlockNumberAndIndex`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` / `…ByHash`, `eth_getBlockReceipts`,
-`eth_getBlockTransactionCountByNumber` / `…ByHash`, `eth_getLogs` (without `blockHash`, see
-[Differences from Ethereum](docs/run-a-chain/08-proxy.md#differences-from-ethereum)), filters
+`eth_getBlockTransactionCountByNumber` / `…ByHash`, `eth_getLogs` (by `blockHash` with the setting
+`logs_by_block_hash`, on in the kit: see [Reads](docs/run-a-chain/08-proxy.md#reads)), filters
 (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`,
 `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), uncle methods (always
 empty), `eth_syncing`, `eth_accounts`, `net_version`, `net_listening`, `net_peerCount`,

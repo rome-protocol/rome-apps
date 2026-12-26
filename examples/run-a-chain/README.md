@@ -70,7 +70,7 @@ PostgreSQL, the schema migrations, Hercules and the proxy of one Rome chain, wit
 
 Edit `.env` or `templates/`, run `./render.sh`, then `docker compose restart proxy` (or `hercules`). `docker compose up -d` alone keeps the old config in use. See [Change a setting](../../docs/run-a-chain/10-running-it.md#change-a-setting).
 
-Before you restart or stop the proxy, see [Stop or restart the proxy](../../docs/run-a-chain/10-running-it.md#stop-or-restart-the-proxy).
+A restart of the proxy leaves a gap in service: [Stop or restart the proxy](../../docs/run-a-chain/10-running-it.md#stop-or-restart-the-proxy).
 
 ## Stop and reset
 
@@ -78,7 +78,5 @@ Before you restart or stop the proxy, see [Stop or restart the proxy](../../docs
 docker compose down        # stops the services, keeps the database
 docker compose down -v     # also deletes the database
 ```
-
-Before you restart or stop the proxy, see [Stop or restart the proxy](../../docs/run-a-chain/10-running-it.md#stop-or-restart-the-proxy).
 
 Before you move this host from devnet to mainnet, run `docker compose down -v`. See [the guide](../../docs/run-a-chain/README.md).

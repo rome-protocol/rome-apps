@@ -8,7 +8,8 @@
 //     --name "<NAME>" --symbol <SYMBOL> [--uri <URI>] [--send]
 //
 // Without --send it checks and simulates only. Keys are read from files, never from arguments.
-// Give --rpc a URL without an API key: other users of the host can read a command line.
+// Give --rpc a URL without an API key: other users of the host can read a command line. For a URL
+// with a key, leave --rpc out and set SOLANA_RPC_URL in the environment.
 // Test: create-token-metadata.test.mjs.
 import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -146,7 +147,7 @@ export async function run(connection, { mint, authority, payer, name, symbol, ur
 async function main() {
   const { values: args } = parseArgs({
     options: {
-      rpc: { type: "string" },
+      rpc: { type: "string", default: process.env.SOLANA_RPC_URL },
       mint: { type: "string" },
       "mint-authority": { type: "string" },
       payer: { type: "string" },

@@ -54,7 +54,7 @@ Database size grows with your chain's history. Hercules does not delete old rows
 | `spl-token`, to create and inspect the gas mint ([page 4](04-gas-token.md)) | current |
 | Node.js with `npm`, to name the gas token ([page 4](04-gas-token.md#add-the-name-and-symbol)) and deploy the wrapper factory ([page 9](09-first-transactions.md#contracts-most-apps-need)) | current |
 | `python3`, to wrap the gas token ([page 9](09-first-transactions.md#wrap-your-gas-token)) | current |
-| rome-apps image | `ghcr.io/rome-protocol/rome-apps:<VERSION>-<NETWORK>`, for example `v0.9.0-testnet`. Rome tells you the version, and it goes into `.env`. The network is `testnet` or `mainnet`, the build of the program ([page 5](05-registration.md#the-image-tag)). |
+| rome-apps image | `ghcr.io/rome-protocol/rome-apps:<VERSION>-<NETWORK>`, for example `v0.9.1-testnet`. Rome tells you the version, and it goes into `.env`. The network is `testnet` or `mainnet`, the build of the program ([page 5](05-registration.md#the-image-tag)). |
 
 Where to get them:
 

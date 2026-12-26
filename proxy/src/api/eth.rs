@@ -68,6 +68,55 @@ fn parse_log_filter(filter: &Value) -> (Vec<Address>, Vec<Option<Vec<H256>>>) {
     (addresses, topics)
 }
 
+/// geth's code and message for a block hash that names no block.
+const UNKNOWN_BLOCK_CODE: i32 = -32000;
+const UNKNOWN_BLOCK_MESSAGE: &str = "unknown block";
+
+fn rpc_error(code: i32, message: &'static str) -> ApiError {
+    ApiError::ResponseFailed(ErrorObjectOwned::owned(code, message, None::<String>))
+}
+
+/// The `blockHash` of a log filter (`logs_by_block_hash`): `None` when it is absent or
+/// `null`. It cannot come with `fromBlock` or `toBlock`.
+fn log_block_hash(filter: &Value) -> Result<Option<H256>> {
+    let present = |key: &str| filter.get(key).filter(|v| !v.is_null());
+    let Some(value) = present("blockHash") else {
+        return Ok(None);
+    };
+    let invalid = |message| rpc_error(jsonrpsee::types::error::INVALID_PARAMS_CODE, message);
+    if present("fromBlock").is_some() || present("toBlock").is_some() {
+        return Err(invalid("blockHash cannot be used with fromBlock or toBlock"));
+    }
+    value
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|hex| hex.len() == 64)
+        .and_then(|hex| H256::from_str(hex).ok())
+        .map(Some)
+        .ok_or_else(|| invalid("blockHash must be a 32-byte hex string"))
+}
+
+/// The logs of the block `hash` names. `resolve` and `read` are two database reads, and
+/// the block can be removed or replaced between them, so an empty answer is checked
+/// against the hash again: an unknown block is never an empty list.
+async fn logs_of_named_block<R, RF, L, LF>(hash: H256, resolve: R, read: L) -> Result<Vec<Log>>
+where
+    R: Fn() -> RF,
+    RF: std::future::Future<Output = Result<Option<U64>>>,
+    L: FnOnce(U64) -> LF,
+    LF: std::future::Future<Output = Result<Vec<Log>>>,
+{
+    let unknown = || rpc_error(UNKNOWN_BLOCK_CODE, UNKNOWN_BLOCK_MESSAGE);
+    let number = resolve().await?.ok_or_else(unknown)?;
+    let mut logs = read(number).await?;
+    // A number can name more than one stored block; only the named one answers.
+    logs.retain(|log| log.block_hash == Some(hash));
+    if logs.is_empty() && resolve().await?.is_none() {
+        return Err(unknown());
+    }
+    Ok(logs)
+}
+
 /// `finalized` / `safe` block numbers resolved ahead of the synchronous
 /// `resolve_block` closures. Both `None` (the `finalized_safe_tags` setting off,
 /// or the tag not named) makes those tags count as `latest`, as before.
@@ -176,6 +225,27 @@ impl Proxy {
                 .await
             }
         }
+    }
+
+    /// `eth_getLogs` by `blockHash`: the logs of exactly that block.
+    async fn get_logs_of_block(
+        &self,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        hash: H256,
+        filter: &Value,
+    ) -> Result<Vec<Log>> {
+        let (addresses, topics) = parse_log_filter(filter);
+        let client = &self.rome_evm_client;
+        let resolve = move || async move {
+            client
+                .resolve_block_number(BlockId::Hash(hash))
+                .await
+                .map_err(ApiError::RomeEvmError)
+        };
+        logs_of_named_block(hash, resolve, |number| {
+            self.get_logs_held(permit, number, number, addresses, topics)
+        })
+        .await
     }
 
     /// One log read for a polled filter or subscription (`strict_filters`):
@@ -712,6 +782,8 @@ impl EthServer for Proxy {
             };
             result
         };
+        // `shutdown_drain_ms` (default-off): off, this is `send` itself.
+        let send = self.drainable(send);
         let result: Result<TxHash> = match guard_target {
             // A guard is on: the send runs in its own task so a client that
             // disconnects mid-request cannot skip recording the failure.
@@ -879,6 +951,14 @@ impl EthServer for Proxy {
     async fn eth_get_logs(&self, filter: Value) -> Result<Vec<Log>> {
         // `get_logs_max_concurrent`: a free slot, or -32005 at once. Off: no-op.
         let permit = filters::try_log_permit(self.get_logs_limiter.as_ref())?;
+        // `logs_by_block_hash` (default-off): off, `blockHash` is not read.
+        if self.logs_by_block_hash {
+            if let Some(hash) = log_block_hash(&filter)? {
+                let logs = self.get_logs_of_block(permit, hash, &filter).await?;
+                tracing::info!("eth_get_logs(block_hash={hash:?}) -> {} logs", logs.len());
+                return Ok(logs);
+            }
+        }
         // Resolve "latest" to the current block number
         let latest = self
             .rome_evm_client
@@ -1369,6 +1449,65 @@ mod tests {
     //! structs and this proxy's Jito-promotion predicate share one decoder; its
     //! contract tests live alongside it there.
     use super::*;
+
+    /// `logs_by_block_hash`: an absent or `null` `blockHash` is the range query; a hash
+    /// with a range, or anything that is not a 32-byte hex hash, is -32602.
+    #[test]
+    fn log_filter_block_hash_is_parsed_strictly() {
+        let code = |filter: Value| match log_block_hash(&filter) {
+            Err(e) => ErrorObjectOwned::from(e).code(),
+            Ok(_) => panic!("accepted {filter}"),
+        };
+        let hash = format!("0x{}", "ab".repeat(32));
+        assert_eq!(
+            log_block_hash(&json!({ "blockHash": hash })).unwrap(),
+            Some(H256::repeat_byte(0xab))
+        );
+        assert_eq!(
+            log_block_hash(&json!({ "blockHash": hash, "fromBlock": null })).unwrap(),
+            Some(H256::repeat_byte(0xab))
+        );
+        assert_eq!(log_block_hash(&json!({})).unwrap(), None);
+        assert_eq!(log_block_hash(&json!({ "blockHash": null, "fromBlock": "0x1" })).unwrap(), None);
+        assert_eq!(code(json!({ "blockHash": hash, "fromBlock": "0x1" })), -32602);
+        assert_eq!(code(json!({ "blockHash": hash, "toBlock": "latest" })), -32602);
+        for bad in [
+            json!("0x1234"),
+            json!("ab".repeat(32)),
+            json!(format!("0x{}", "zz".repeat(32))),
+            json!(7),
+            json!([hash]),
+        ] {
+            assert_eq!(code(json!({ "blockHash": bad })), -32602);
+        }
+    }
+
+    /// A block removed or replaced between the hash lookup and the log read is -32000,
+    /// not an empty list; a known block without logs stays an empty list.
+    #[tokio::test]
+    async fn a_block_gone_between_the_two_reads_is_unknown() {
+        let hash = H256::repeat_byte(0xab);
+        let other = Log {
+            block_hash: Some(H256::repeat_byte(0xcd)),
+            ..Default::default()
+        };
+        for replaced in [vec![], vec![other]] {
+            let lookups = std::cell::Cell::new(0);
+            let resolve = || {
+                lookups.set(lookups.get() + 1);
+                let found = (lookups.get() == 1).then(|| U64::from(7));
+                async move { Ok(found) }
+            };
+            let out = logs_of_named_block(hash, resolve, |_| async move { Ok(replaced) }).await;
+            let error = ErrorObjectOwned::from(out.expect_err("the block is gone"));
+            assert_eq!(error.code(), -32000);
+            assert_eq!(error.message(), "unknown block");
+        }
+
+        let known = || async { Ok(Some(U64::from(7))) };
+        let out = logs_of_named_block(hash, known, |_| async { Ok(vec![]) }).await;
+        assert!(out.expect("a known block without logs").is_empty());
+    }
 
     /// `finalized_safe_tags` off: the resolved tags are empty, so `finalized` and
     /// `safe` count as `latest`, exactly as before; the other arms are untouched.

@@ -2,7 +2,7 @@
 #
 # Required environment (shell or .env file next to this compose file):
 #   ROME_APPS_IMAGE   image to use, with the release and the network in its tag:
-#                     ghcr.io/rome-protocol/rome-apps:v0.9.0-testnet or :v0.9.0-mainnet
+#                     ghcr.io/rome-protocol/rome-apps:v0.9.1-testnet or :v0.9.1-mainnet
 #   PROGRAM_ID   Rome EVM program address (base58)
 #   CHAIN_ID     rollup chain ID
 #   SOLANA_RPC   Solana JSON-RPC URL

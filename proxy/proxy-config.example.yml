@@ -54,6 +54,7 @@ ethereum_storage:
   # pg_reads_off_workers: false  # OPTIONAL, default off — run Postgres reads on the blocking pool
   # get_logs_index_bounds: false  # OPTIONAL, default off; exact only with hercules parse_mode single_state_slot_aligned; see docs/PROXY.md §9.3
   # receipt_log_index_fix: false  # OPTIONAL, default off = today's receipt logIndex — a receipt's logIndex is the block-wide index eth_getLogs returns (reads only; stored data is not changed); docs/PROXY.md §9
+  # fill_block_fields: false      # OPTIONAL, default off — blocks and receipts are read with logsBloom, and a block with transactions with roots that are not the empty-list root (reads only); docs/PROXY.md §9.8
   # solana_v1_old_id_lookup: false  # OPTIONAL (pg_storage), default off — an old Solana-wallet tx id resolves when it maps to exactly one tx; on BEFORE N in every proxy; docs/PROXY.md §9.7
   connection:
     database_url: "postgres://user:pass@host/db"
@@ -173,6 +174,11 @@ get_logs_max_block_range: 10000    # OPTIONAL, default unlimited — returns -32
 # than the window is refused (-32000); latest/pending/safe/finalized are unchanged.
 # refuse_historical_state: false            # OPTIONAL, default off — off is byte-identical to today
 # historical_state_window_blocks: 1000      # OPTIONAL, default 1000 — how far behind the head a read may name
+
+# ── Block-hash logs, shutdown drain, node errors (docs/PROXY.md §9.8) ─────────
+# logs_by_block_hash: false            # OPTIONAL, default off — eth_getLogs with blockHash answers with that block's logs
+# shutdown_drain_ms: 0                 # OPTIONAL, default 0 (off) — on SIGTERM/SIGINT finish requests and sends for at most this long, then exit 0; the container stop time must be longer
+# transport_errors_as_internal: false  # OPTIONAL, default off — a Solana node that gives no answer is -32603 with no data
 
 # ── Sender-bound id of Solana-wallet txs ──────────────────────────────────────
 # With these on, a Solana-wallet send/compose returns an id bound to the wallet:

@@ -89,7 +89,8 @@ read_pool_enabled: true      # default true; dedicated low-priority pool for rea
 
 Further settings, all off or unset by default (log query limits and strict filters, block tags,
 error redaction, failed-on-chain guards, pre-instructions, historical state, sender-bound ids,
-RPC failover), are listed in [`docs/PROXY.md` §9](docs/PROXY.md#91-settings-behind-switches) and in
+RPC failover, `logs_by_block_hash`, `ethereum_storage.fill_block_fields`, `shutdown_drain_ms`,
+`transport_errors_as_internal`), are listed in [`docs/PROXY.md` §9](docs/PROXY.md#91-settings-behind-switches) and in
 [`proxy-config.example.yml`](proxy-config.example.yml).
 
 ## How the read and write lanes work

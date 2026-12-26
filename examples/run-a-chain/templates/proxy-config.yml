@@ -38,6 +38,7 @@ ethereum_storage:
   get_logs_max_response_bytes: 5000000
   receipt_log_index_fix: true             # receipt logIndex equals the eth_getLogs logIndex
   solana_v1_old_id_lookup: true
+  fill_block_fields: true                 # logsBloom and non-empty roots, computed on read
   connection:
     database_url: "postgres://rome:${POSTGRES_PASSWORD}@postgres:5432/rome"
     max_connections: 16
@@ -80,10 +81,15 @@ emulate_pre_instructions: true
 solana_v1_sender_bound_id: true
 solana_v1_sender_bound_id_slot: ${START_SLOT}   # the same number as in Hercules
 
+# Stop and node errors
+shutdown_drain_ms: 35000                  # on a stop, finish requests and sends first; keep stop_grace_period longer
+transport_errors_as_internal: true        # a node that gives no answer is -32603, not a revert
+
 # Reads
 get_logs_max_block_range: 10000
 get_logs_max_block_range_with_address: 100000
 get_logs_max_concurrent: 8
+logs_by_block_hash: true                  # eth_getLogs takes a blockHash
 strict_filters: true
 finalized_safe_tags: true
 refuse_historical_state: true             # Rome keeps no per-block state

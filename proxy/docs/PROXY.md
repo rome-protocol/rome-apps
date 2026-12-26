@@ -348,6 +348,7 @@ indexer and Solana client keys) are described in full in
 | `emulate_pre_instructions`, `pre_instruction_limits`, `pre_instruction_profiles` | top level | off | `opts.preInstructions` (§9.5). |
 | `refuse_historical_state`, `historical_state_window_blocks` | top level | `false`, `1000` | Refuse state reads at old blocks (§9.6). |
 | `solana_v1_sender_bound_id`, `solana_v1_sender_bound_id_slot`, `ethereum_storage.solana_v1_old_id_lookup` | top level / `pg_storage` | off | Sender-bound ids of Solana-wallet transactions (§9.7). |
+| `logs_by_block_hash`, `ethereum_storage.fill_block_fields`, `shutdown_drain_ms`, `transport_errors_as_internal` | top level / `pg_storage` | `false`, `false`, `0`, `false` | Logs by block hash, block fields, drain on stop, node errors as `-32603` (§9.8). |
 
 Hercules settings that go with these (`storage.pg_reads_off_workers`, `index_head_slot`,
 `finalize_after_recheck` and the block parser switches) are in
@@ -510,8 +511,9 @@ keys gets the SDK default for each key it leaves out. Example: `proxy-config.exa
 The pre-instruction work runs on the read pool, so `emulate_pre_instructions: true` with
 `read_pool_enabled: false` stops the proxy at start-up. A bad input, a refused program or
 account, a size or CU bound and a failed instruction are `-32602` (the message names the limit
-and the setting); a revert is code `3`; a failed account read is `-32000`. With the switch off a
-request that carries `preInstructions` gets `-32602`; a request without them is unchanged.
+and the setting); a revert is code `3`; a failed account read is `-32000` (`-32603` with
+`transport_errors_as_internal`, when the node gave no answer: §9.8). With the switch off a request
+that carries `preInstructions` gets `-32602`; a request without them is unchanged.
 
 ### 9.6 Refusing old blocks (`refuse_historical_state`)
 
@@ -551,6 +553,18 @@ Order to turn it on:
 To go back: turn `solana_v1_sender_bound_id` off first, then unset the slot on the indexers.
 
 ---
+
+### 9.8 Block-hash logs, block fields, shutdown drain and node errors (all off by default)
+
+| Key | Where | Default | On |
+|---|---|---|---|
+| `logs_by_block_hash` | top level | `false` | `eth_getLogs` with `blockHash` answers with the logs of exactly that block, with the address and topic filters. `blockHash` with `fromBlock` or `toBlock`, or a value that is not a `0x` 32-byte hex hash, is `-32602`. A hash that names no block is `-32000 unknown block`, never an empty list. A `null` `blockHash` counts as absent. Filters and subscriptions are not changed. Off: `blockHash` is ignored and the latest block answers. |
+| `fill_block_fields` | `ethereum_storage` (`pg_storage` only) | `false` | A receipt's `logsBloom` is the bloom of its logs. A block with transactions has the bloom of all their logs (one more query), and `transactionsRoot` and `receiptsRoot` `0x00..01`: markers, not tries, so that clients such as go-ethereum's `ethclient` accept the block (they compare a root only with the empty-list root); `ethclient` still returns an error for a block with a deposit, which is shown as type `0x0` with `gasPrice: null`. A block without transactions is unchanged. Applies to blocks by number and by hash, receipts, block receipts and `newHeads`. Computed on read: nothing stored changes, no reindex. |
+| `shutdown_drain_ms` | top level | `0` (off) | On SIGTERM or SIGINT the proxy closes its listening socket, lets the requests in progress and their sends finish, and exits `0` when they are done or when this many milliseconds have passed, logging how many were left. Idle connections are closed at once. While it is set, each send runs in its own task, so it ends even if its client disconnects. `/healthz` on `metrics_host` answers `503` during the drain. **The container stop time must be longer than this value** (for example `stop_grace_period`), or the process is killed first. Set `ethereum_storage.pg_reads_off_workers: true` with it: without that, a slow database read can hold the exit past the limit. Off, as before: nothing handles SIGTERM, so it ends the process at once, except as process 1 of a container, which ignores it and is killed when the stop time ends; ctrl-c ends it with an error. |
+| `transport_errors_as_internal` | top level | `false` | A connect error, timeout, io error, HTTP 5xx or HTTP 429 from the Solana node reaches the client as `-32603`, `Solana node request failed`, with no `data`. This includes a revert that a precompile made of a failed account read, and a handler that panicked on one (the connection is answered, not closed). The cause is logged at `warn`, except for a handler that panicked on the request's own task (`eth_estimateGas`, for one): then only the panic line is logged, without the cause when `redact_panic_payloads` is on. Reverts, emulation errors, Solana program errors and JSON-RPC error answers of the node (for example preflight `-32002`, unhealthy `-32005`) are unchanged. Nothing is retried. A send that times out may still have landed, so check the transaction's receipt before treating it as failed; when the confirmation of an `eth_sendRawTransaction` times out, the answer stays `-32000` and names the Solana signature. `rome_isCompatible` can still answer `-32000`. Off: as before. |
+
+The effective values are logged at start-up (`logs_by_block_hash=... shutdown_drain_ms=... transport_errors_as_internal=...`
+and `ethereum_storage.fill_block_fields=...`).
 
 ## 10. References
 
