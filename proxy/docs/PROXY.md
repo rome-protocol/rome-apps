@@ -191,6 +191,11 @@ the surplus threads spin in the pool lock instead of emulating.
 **`ws` mode** uses a single shared `logsSubscribe` stream — steady-state it issues **zero**
 poll RPCs and falls back to batched poll only if the stream drops (`on_ws_fail: poll`).
 
+**Use `poll`.** A node's `logsSubscribe` can also report transactions that were only simulated
+(reported on Agave 4.5: [agave#17692](https://github.com/anza-xyz/agave/issues/17692)), so in `ws` and
+`hybrid` mode a notification does not prove that a send landed. `poll` reads
+`getSignatureStatuses`, in batches of up to 256 pending sends.
+
 **Confirmed-commitment floor.** With `commitment: confirmed`, confirmation lands about two
 slots after submission, so a single `eth_sendRawTransaction` round-trip is roughly
 emulation (a few hundred ms) plus two slot times, on the order of one second on a typical
@@ -406,9 +411,7 @@ solana:
     enabled: true
     urls: ["<fallback node>"]   # ordered, never the primary; may carry a key
   confirm:
-    mode: ws
-    ws_url: "<primary ws>"
-    poll_on_ws_drop: true
+    mode: poll                  # with ws (see §5 first): also ws_url: "<primary ws>" and poll_on_ws_drop: true
 ```
 
 The start-up log states whether failover is on and prints hosts only. With

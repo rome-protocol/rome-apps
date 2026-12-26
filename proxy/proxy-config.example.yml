@@ -32,7 +32,7 @@ solana:
   #   max_slot_lag: 25                # the primary may be this many slots behind the fallback and still count as caught up
   #   request_timeout_ms: 5000
   confirm:
-    mode: ws                 # poll | ws | hybrid   (omit ⇒ poll @ 200ms)
+    mode: poll               # poll | ws | hybrid   (omit ⇒ poll @ 200ms); keep poll: docs/PROXY.md §5
     ws_url: "wss://your-solana-rpc/ws"   # required for ws / hybrid
     on_ws_fail: poll         # poll | error  (ws: fall back to poll while ws is down)
     # poll_on_ws_drop: false   # OPTIONAL, default off (mode ws + on_ws_fail poll): when every ws stream drops while a signature is being waited on, also poll for it until the deadline instead of riding the dead stream to the timeout. docs/PROXY.md §9

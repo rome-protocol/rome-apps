@@ -24,9 +24,7 @@ solana:
   rpc_url: "https://your-solana-rpc"
   commitment: confirmed
   confirm:
-    mode: ws                 # poll | ws | hybrid   (omit => poll every 200 ms)
-    ws_url: "wss://your-solana-rpc"
-    on_ws_fail: poll         # poll | error  (ws mode: fall back to polling while ws is down)
+    mode: poll               # the default; keep it: docs/PROXY.md §5
     poll_interval_ms: 200
     timeout_ms: 30000
 

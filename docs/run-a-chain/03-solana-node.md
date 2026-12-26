@@ -52,7 +52,7 @@ Hercules starts at your registration slot. If it is stopped for longer than your
 
 - `getHealth`: the proxy's failover probe calls it on `rpc_url` every 5 seconds when `solana.failover` is on. The kit turns failover on. If the method is blocked, the proxy moves to the fallback node and stays there.
 - `isBlockhashValid`: the CLI's `deposit` calls it while it waits for its transaction.
-- the WebSocket `logsSubscribe`: the proxy, when `solana.confirm.mode` is `ws` or `hybrid`.
+- the WebSocket `logsSubscribe`: the proxy, only when `solana.confirm.mode` is `ws` or `hybrid`. The kit uses `poll` ([page 8](08-proxy.md#solana)).
 
 If your node or provider allows only listed methods, allow all of these. `preflight.sh` and the Solana command-line tools also call `getVersion`.
 
@@ -92,7 +92,7 @@ A hosted RPC provider can stand in for your node on **devnet**, and serve as the
 - **Log limit.** It is a node setting. You cannot change it on a hosted endpoint. Unless the provider states that it keeps longer logs, assume 10,000 bytes. A large EVM event is then cut.
 - **Rate limits.** With the kit's settings and no user traffic (Solana devnet, v0.9.0, December 2026) the services make about 41 requests a second, about 3.5 million a day: about 34 a second from Hercules (3.0 million a day) and 7 from the proxy (0.6 million). Hercules asks for every slot and reads every transaction of the rome-evm program, those of other chains on the program too, so the number grows with their traffic and yours. A catch-up after a stop needs much more, see [page 7](07-database-and-hercules.md#start-and-check). Your node or your provider plan must allow this. Do not use the free public endpoints (`api.devnet.solana.com`, `api.mainnet-beta.solana.com`) to run a chain.
 - **History.** Ask how far back `getBlock` and `getSignaturesForAddress` go.
-- **WebSocket.** `logsSubscribe` must be available if you use `confirm.mode: ws`.
+- **WebSocket.** `preflight.sh` checks that it answers. With the kit's `confirm.mode: poll` the proxy does not use it.
 - **API keys.** A key in the URL ends up in config files. Protect them. The proxy has `redact_upstream_errors` and `redact_panic_payloads` to keep URLs out of error messages.
 
 Next: [Gas token](04-gas-token.md).

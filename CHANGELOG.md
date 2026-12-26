@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+- **run-a-chain kit**: `solana.confirm.mode` is `poll`, no longer `ws`. A node's `logsSubscribe`
+  can also report transactions that were only simulated (reported on Agave 4.5), so a
+  notification does not prove that a send landed. No new image. A running chain: set `mode: poll`
+  in `templates/proxy-config.yml`, then
+  [change a setting](docs/run-a-chain/10-running-it.md#change-a-setting).
+
 ## [0.9.1]
 
 Built with `rome-sdk` v0.9.1, `mollusk` v0.9.0 and `rome-evm` at `5ae501d`. The new proxy

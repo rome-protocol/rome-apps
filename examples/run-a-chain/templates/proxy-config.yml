@@ -11,9 +11,9 @@ solana:
   commitment: confirmed
   single_account_reads_via_multiple: true   # a node error is not read as "account missing"
   confirm:
-    mode: ws                              # poll | ws | hybrid
+    mode: poll                            # keep poll: guide page 8
     ws_url: "${SOLANA_WS_URL}"
-    poll_on_ws_drop: true                 # also poll while the WebSocket is down
+    poll_on_ws_drop: true                 # read with mode ws only
   failover:
     enabled: true                         # stays off if the url equals rpc_url
     urls:
